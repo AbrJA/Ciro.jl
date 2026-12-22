@@ -87,6 +87,7 @@ function io_release(io::SocketsIO, st::HTTPConn)
     delete!(io.states, id)
     delete!(io.entries, id)
     Threads.atomic_sub!(io.server.runtime.conn_count, 1)
+    _telemetry_connection!(io, -1)
     if length(io.free) < _MAX_POOLED_STATES
         _shrink_buffers!(st)
         push!(io.free, st)
@@ -231,6 +232,7 @@ function _sockets_accept_loop(io::SocketsIO)
             close(sock)
             continue
         end
+        _telemetry_connection!(io, 1)
 
         st = isempty(io.free) ? HTTPConn(sock; max_headers=io.cfg.max_headers) : pop!(io.free)
         st.handle = sock

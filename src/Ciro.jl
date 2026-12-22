@@ -58,14 +58,15 @@ export matched, not_found, method_not_allowed
 export post!, patch!, head!, options!, group!
 
 # Server
-export Server, start!, stop!
+export Server, start!, stop!, server_status, isrunning
 
 # Extension points (abstract types + functions)
 export AbstractRouter, AbstractLogger, AbstractCatcher, AbstractBackend
 export AbstractExecutor, SyncExecutor, AsyncExecutor, execute!
-export isasync, start_executor!, stop_executor!
+export isasync, start_executor!, stop_executor!, pending_count, shed_count
 export AbstractTelemetry, NullTelemetry, ServerMetrics, AccessLog
 export telemetry_request!, telemetry_response!, telemetry_read!, telemetry_exception!
+export telemetry_connection!, telemetry_pending!, telemetry_shed!
 export telemetry_active, telemetry_capture_path, metrics_snapshot
 export IOUringBackend, io_uring_available
 export NullLogger, DefaultCatcher

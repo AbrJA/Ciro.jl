@@ -10,10 +10,10 @@ HTTP server engine. Provides:
 module Core
 
 using ..Interface
-using ..Interface: Request, RequestContext, Response, RouteResult, matched, not_found, method_not_allowed, log!, execute!, freeze!
+using ..Interface: Request, RequestContext, Response, RouteResult, matched, not_found, method_not_allowed, log!, execute!, freeze!, _escape_log_field
 import ..Interface: stop!, _TelemetryCatcher
 using ..Backend
-using ..Runtime: dispatch, dispatch_async
+using ..Runtime: dispatch, dispatch_async, pending_count, shed_count
 using ..HTTP
 import ..HTTP: io_config, io_running, io_read, io_acquire_buffer, io_write,
                io_on_write, io_shutdown, io_close, io_release, io_dispatch,
@@ -30,6 +30,6 @@ include("server.jl")
 include("worker.jl")
 include("sockets.jl")
 
-export Server, start!, stop!
+export Server, start!, stop!, server_status, isrunning
 
 end # module Core

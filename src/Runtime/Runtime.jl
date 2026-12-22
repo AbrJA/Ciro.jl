@@ -55,6 +55,16 @@ end
 
 # Application
 
+"""
+    Application(; router, executor=SyncExecutor(), logger=NullLogger(),
+                catcher=DefaultCatcher(logger), transport=FakeTransport())
+
+Transport-free application surface for tests and embedded synchronous use.
+`Application` drives the same [`dispatch`](@ref) pipeline as `Server`, but it
+is **synchronous only** in 0.1.0: `FakeTransport` delivers requests one at a
+time on the caller's task, and `AsyncExecutor` is rejected by `execute!`
+(use `Server` for async handlers and streaming).
+"""
 mutable struct Application{R <: AbstractRouter, E <: AbstractExecutor,
                            L <: AbstractLogger, C <: AbstractCatcher,
                            T <: AbstractTransport}
@@ -70,7 +80,7 @@ end
 function Application(; router::AbstractRouter,
                      executor::AbstractExecutor = SyncExecutor(),
                      logger::AbstractLogger     = NullLogger(),
-                     catcher::AbstractCatcher   = DefaultCatcher(),
+                     catcher::AbstractCatcher   = DefaultCatcher(logger),
                      transport::AbstractTransport = FakeTransport())
     return Application(router, executor, logger, catcher, transport, false, false)
 end

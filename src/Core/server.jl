@@ -81,12 +81,24 @@ struct Server{
     telemetry :: T
     config    :: ServerConfig
     runtime   :: ServerRuntime
+    on_start  :: Union{Nothing,Function}
+    on_stop   :: Union{Nothing,Function}
 end
 
+"""
+    Server(; router, logger, catcher, executor, telemetry, on_start, on_stop, ...)
+
+Build an immutable server. If `catcher` is omitted, it defaults to
+`DefaultCatcher(logger)` so handler exceptions are logged through `logger`
+(`NullLogger` by default). `on_start(server)` and `on_stop(server)` are
+optional lifecycle hooks: `on_start` runs before the event loops start, and
+`on_stop` runs during shutdown after the executor stops (hook errors are logged
+and do not mask shutdown). Use [`server_status`](@ref) for a status snapshot.
+"""
 function Server(;
     router::AbstractRouter,
     logger::AbstractLogger      = NullLogger(),
-    catcher::AbstractCatcher    = DefaultCatcher(),
+    catcher::AbstractCatcher    = DefaultCatcher(logger),
     executor::AbstractExecutor  = SyncExecutor(),
     telemetry::AbstractTelemetry = NullTelemetry(),
     backend::Symbol             = :auto,
@@ -102,11 +114,18 @@ function Server(;
     stream_timeout_ms::Int      = 0,
     max_connections::Int        = 1024,
     shutdown_timeout::Float64   = 5.0,
+    on_start                    = nothing,
+    on_stop                     = nothing,
 )
+    on_start === nothing || on_start isa Function ||
+        throw(ArgumentError("on_start must be a function or nothing"))
+    on_stop === nothing || on_stop isa Function ||
+        throw(ArgumentError("on_stop must be a function or nothing"))
     config = ServerConfig(; backend, host, port, backlog, max_body_size, max_header_bytes,
                           max_headers, header_timeout_ms, body_timeout_ms, idle_timeout_ms,
                           stream_timeout_ms, max_connections, shutdown_timeout)
-    return Server(router, logger, catcher, executor, telemetry, config, ServerRuntime())
+    return Server(router, logger, catcher, executor, telemetry, config, ServerRuntime(),
+                  on_start, on_stop)
 end
 
 """
@@ -142,7 +161,9 @@ Start the server. Blocks until [`stop!`](@ref) is called or an interrupt
 (SIGINT / Ctrl-C) is received. Shutdown is graceful: accepting stops
 immediately, in-flight writes are flushed, idle keep-alive connections are
 closed, and workers exit once every connection is released (or after
-`config.shutdown_timeout` seconds).
+`config.shutdown_timeout` seconds). The optional `on_start(server)` hook runs
+before the event loops start; `on_stop(server)` runs in the shutdown `finally`
+path (hook failures are logged).
 
 `nworkers` defaults to `nthreads()` for `:uring` and `1` for `:sockets` (the
 Sockets backend uses a single accept loop and ignores `nworkers`). With
@@ -175,16 +196,31 @@ function start!(server::Server; queue_depth::Int=4096, nworkers::Int=0)
              "sockets backend ignores nworkers=$nworkers (single accept loop)")
         nworkers = 1
     end
-    start_executor!(server.executor)
+    start_executor!(server.executor, server.telemetry)
     log!(server.logger, Info,
          "Ciro starting on $(server.config.host):$(server.config.port) (backend=:$backend)")
     try
+        server.on_start === nothing || server.on_start(server)
         _start_workers(server, queue_depth, nworkers, backend)
     catch e
-        e isa InterruptException || rethrow(e)
+        if e isa InterruptException
+            # graceful interrupt: fall through to finally
+        else
+            log!(server.logger, Error,
+                 "Ciro server error: $(_escape_log_field(sprint(showerror, e)))")
+            rethrow(e)
+        end
     finally
         server.runtime.running[] = false
         stop_executor!(server.executor)
+        if server.on_stop !== nothing
+            try
+                server.on_stop(server)
+            catch err
+                log!(server.logger, Error,
+                     "Ciro on_stop hook failed: $(_escape_log_field(sprint(showerror, err)))")
+            end
+        end
         log!(server.logger, Info, "Ciro stopped")
     end
 end
@@ -194,4 +230,23 @@ function stop!(server::Server)
     server.runtime.running[] = false
     log!(server.logger, Info, "Ciro stop requested")
     return server
+end
+
+"""Whether the server is currently running."""
+@inline isrunning(server::Server)::Bool = server.runtime.running[]
+
+"""
+    server_status(server) -> NamedTuple
+
+Point-in-time status snapshot for health checks and dashboards: `running`,
+`connections` (currently accepted connections), `pending` and `shed` from the
+executor, and `max_connections`. Values are independent atomic reads (not a
+transactional snapshot). `pending`/`shed` are 0 for synchronous executors.
+"""
+function server_status(server::Server)
+    return (running         = server.runtime.running[],
+            connections     = server.runtime.conn_count[],
+            pending         = pending_count(server.executor),
+            shed            = shed_count(server.executor),
+            max_connections = server.config.max_connections)
 end

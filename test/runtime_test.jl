@@ -318,13 +318,15 @@ using PicoHTTPParser
         router = Trie()
         get!(router, "/hold", _ -> (sleep(0.5); text("held")))
 
+        metrics = ServerMetrics()
         ex = AsyncExecutor(worker_threads=1, max_pending=1)
-        start_executor!(ex)
+        start_executor!(ex, metrics)
         try
             replies = Channel{Any}(4)
             @test dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/hold"),
                                  r -> put!(replies, r)) === true
             @test Ciro.Runtime.pending_count(ex) == 1
+            @test metrics_snapshot(metrics).pending == 1
 
             @test dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/hold"),
                                  r -> put!(replies, r)) === false
@@ -333,10 +335,12 @@ using PicoHTTPParser
             @test shed.status == 503
             @test header(shed, "Retry-After") == "1"
             @test Ciro.Runtime.shed_count(ex) == 1
+            @test metrics_snapshot(metrics).shed == 1
 
             @test timedwait(() -> isready(replies), 5.0) == :ok
             held = take!(replies)
             @test held.status == 200 && String(held.body) == "held"
+            @test timedwait(() -> metrics_snapshot(metrics).pending == 0, 5.0) == :ok
         finally
             stop_executor!(ex)
         end

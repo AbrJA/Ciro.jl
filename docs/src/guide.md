@@ -171,6 +171,13 @@ Run Julia with more threads than event-loop workers (for example
 `julia --threads=6` for `nworkers=2` and `worker_threads=4`) so handlers can
 run in parallel.
 
+Handlers run to completion: there is no handler cancellation or per-handler
+timeout in 0.1.0. `stop_executor!` drains queued jobs with `503` but does not
+wait for running handlers, and `stream_timeout_ms` only bounds streaming
+responses. Enforce timeouts inside handlers for external calls.
+`Application`/`FakeTransport` is synchronous only (tests and embedded use); use
+`Server` for `AsyncExecutor` and streaming.
+
 ### Streaming and Server-Sent Events
 
 A streaming body runs on an async worker; each write is flushed with
@@ -217,18 +224,49 @@ metrics = ServerMetrics()
 server = Server(; router, telemetry=metrics)
 metrics_snapshot(metrics)
 # (requests = 0, responses = 0, status_1xx = 0, status_2xx = 0, status_3xx = 0,
-#  status_4xx = 0, status_5xx = 0, exceptions = 0, bytes_in = 0, bytes_out = 0)
+#  status_4xx = 0, status_5xx = 0, exceptions = 0, bytes_in = 0, bytes_out = 0,
+#  active_connections = 0, pending = 0, shed = 0)
 
 Server(; router, telemetry=AccessLog())        # one line per response to stderr
 Server(; router, telemetry=AccessLog(devnull)) # or any IO
 # 2026-09-26T07:13:25.123 "GET /hello?x=1" 200 123 0.532ms
 ```
 
-`AccessLog` lines contain the request target, status, response bytes, and
-elapsed time (for streams, until the end of the body). Implement
-`AbstractTelemetry` (`telemetry_request!`, `telemetry_response!`,
-`telemetry_read!`, `telemetry_exception!`) to report to another system. The
+`AccessLog` lines contain the escaped request target, status, response bytes,
+and elapsed time (for streams, until the end of the body); quotes, backslashes
+and control/non-ASCII bytes are escaped so one response is one log line.
+Implement `AbstractTelemetry` (`telemetry_request!`, `telemetry_response!`,
+`telemetry_read!`, `telemetry_exception!`, `telemetry_connection!`,
+`telemetry_pending!`, `telemetry_shed!`) to report to another system. The
 default `NullTelemetry` compiles away.
+
+Handler exceptions go to the server logger through `DefaultCatcher(logger)`
+(wired automatically from `Server(; logger=...)`); `NullLogger` keeps them
+silent, and a custom `AbstractCatcher` replaces the behavior.
+
+### Server status and lifecycle hooks
+
+```julia
+using Ciro
+
+router = Trie()
+get!(router, "/hello", ctx -> text("hello"))
+
+server = Server(;
+    router,
+    on_start = s -> @info("server starting", port = s.config.port),
+    on_stop  = s -> @info("server stopped"),
+)
+# start!(server) in one task, then from another:
+# isrunning(server)       -> true
+# server_status(server)   -> (running=true, connections=0, pending=0, shed=0,
+#                             max_connections=1024)
+# stop!(server)
+```
+
+`on_start(server)` runs before the event loops start; `on_stop(server)` runs in
+the shutdown `finally` path after the executor stops. Errors in `on_stop` are
+logged without masking shutdown; `on_start` errors are logged and rethrown.
 
 ### Middleware
 

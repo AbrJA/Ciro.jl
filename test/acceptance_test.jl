@@ -10,6 +10,16 @@ using Test
 using Ciro
 using Sockets
 
+mutable struct AcceptanceLogger <: AbstractLogger
+    messages :: Vector{Tuple{Severity,String}}
+    lock     :: ReentrantLock
+end
+AcceptanceLogger() = AcceptanceLogger(Tuple{Severity,String}[], ReentrantLock())
+Ciro.Interface.log!(l::AcceptanceLogger, level::Severity, msg::String) =
+    (lock(l.lock) do
+        push!(l.messages, (level, msg))
+    end; nothing)
+
 const _LIB_OK = Sys.islinux() && isfile(Ciro.Backend._LIB)
 
 if !_LIB_OK
@@ -1265,6 +1275,70 @@ end
                     stop!(aserver)
                     timedwait(() -> istaskdone(atask), 5.0)
                 end
+            end
+
+            @testset "lifecycle hooks, status, and metrics (in-process sockets)" begin
+                hport = port + 17
+                events = String[]
+                logger = AcceptanceLogger()
+                metrics = ServerMetrics()
+                hrouter = Trie()
+                get!(hrouter, "/hello", _ -> text("hello"))
+                get!(hrouter, "/boom", _ -> error("kaboom"))
+                get!(hrouter, "/slow", _ -> (sleep(0.3); text("slow")))
+                hserver = Server(; router=hrouter, port=hport, backend=:sockets,
+                                 logger=logger, telemetry=metrics,
+                                 executor=AsyncExecutor(worker_threads=1, max_pending=1),
+                                 on_start = s -> push!(events, "start:$(isrunning(s))"),
+                                 on_stop = s -> push!(events, "stop:$(isrunning(s))"))
+                htask = Threads.@spawn start!(hserver; nworkers=1)
+                try
+                    _wait_ready(hport)
+                    @test timedwait(() -> isrunning(hserver), 5.0) == :ok
+                    @test server_status(hserver).running
+                    @test startswith(_julia_request(hport,
+                        "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                        "HTTP/1.1 200")
+                    @test startswith(_julia_request(hport,
+                        "GET /boom HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                        "HTTP/1.1 500")
+                    @test timedwait(() -> length(logger.messages) >= 1, 5.0) == :ok
+                    @test any(m -> m[1] == Error &&
+                                   occursin("Ciro handler error on GET /boom", m[2]),
+                              logger.messages)
+                    @test timedwait(() -> metrics_snapshot(metrics).responses >= 2, 5.0) == :ok
+                    @test timedwait(() ->
+                        metrics_snapshot(metrics).active_connections == 0, 5.0) == :ok
+
+                    # pending gauge and shed counter from the async executor
+                    t1 = @async _julia_request(hport,
+                        "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+                        full=true)
+                    @test timedwait(() ->
+                        metrics_snapshot(metrics).pending == 1, 5.0) == :ok
+                    t2 = @async _julia_request(hport,
+                        "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+                        full=true)
+                    r1 = fetch(t1)
+                    r2 = fetch(t2)
+                    codes = sort([parse(Int, split(r, " ")[2]) for r in (r1, r2)])
+                    @test codes == [200, 503]
+                    @test timedwait(() ->
+                        metrics_snapshot(metrics).shed >= 1, 5.0) == :ok
+                    @test timedwait(() ->
+                        metrics_snapshot(metrics).pending == 0, 5.0) == :ok
+                    st = server_status(hserver)
+                    @test st.pending == 0
+                    @test st.shed == 1
+                    @test st.max_connections == 1024
+                finally
+                    stop!(hserver)
+                    timedwait(() -> istaskdone(htask), 5.0)
+                end
+                @test !isrunning(hserver)
+                @test events == ["start:true", "stop:false"]
+                @test !server_status(hserver).running
+                @test server_status(hserver).connections == 0
             end
 
             @testset "async executor with nworkers == nthreads" begin

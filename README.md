@@ -340,6 +340,12 @@ both adapters run the same wire acceptance suite.
 - Streaming and SSE require `AsyncExecutor` and hold one worker per open
   stream. Request views are valid only during the handler; use `copy(ctx)` to
   retain them.
+- Async handlers have no cancellation or per-handler timeout in 0.1.0:
+  `stop_executor!` drains queued jobs with `503` but does not wait for running
+  handlers, and `stream_timeout_ms` only bounds streaming responses. Enforce
+  timeouts inside handlers for external calls.
+- `Application`/`FakeTransport` is synchronous only (tests and embedded use);
+  use `Server` for `AsyncExecutor` and streaming.
 
 ## Documentation
 

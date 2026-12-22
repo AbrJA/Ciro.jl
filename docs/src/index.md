@@ -18,8 +18,10 @@ often streamed.
   framing validation, `Expect: 100-continue`, `HEAD`/`204`/`304` handling, and
   `501` for unimplemented methods.
 - **Trie router**: typed parameters, groups, wildcards, and `405` with `Allow`.
-- **Telemetry and shutdown**: `ServerMetrics`, `AccessLog`, custom
-  `AbstractTelemetry`, and graceful draining.
+- **Telemetry and shutdown**: `ServerMetrics` (requests, status buckets,
+  active connections, pending/shed), `AccessLog` with escaped targets, error
+  logging through `DefaultCatcher(logger)`, `server_status`/`isrunning`,
+  `on_start`/`on_stop` hooks, and graceful draining.
 - **Small dependency footprint**: `PicoHTTPParser`, `StringViews`, and
   `PrecompileTools`, plus the `Dates` and `Sockets` standard libraries.
 

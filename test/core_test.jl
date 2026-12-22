@@ -128,6 +128,14 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         @test server.catcher isa DefaultCatcher
         @test server.executor isa SyncExecutor
         @test server.runtime.running[] == false
+        @test !isrunning(server)
+        @test server_status(server) == (running = false, connections = 0,
+                                       pending = 0, shed = 0, max_connections = 1024)
+        @test server.on_start === nothing && server.on_stop === nothing
+        @test_throws ArgumentError Server(; router, on_start=1)
+        @test_throws ArgumentError Server(; router, on_stop="not callable")
+        hooked = Server(; router, on_start = _ -> nothing, on_stop = _ -> nothing)
+        @test hooked.on_start isa Function && hooked.on_stop isa Function
 
         server2 = Server(; router, port=3000, host="127.0.0.1", max_body_size=5_000_000)
         @test server2.config.port == 3000

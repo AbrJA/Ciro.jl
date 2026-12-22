@@ -144,6 +144,9 @@ isasync(::AbstractExecutor)::Bool = false
 "Start executor-owned workers (no-op for synchronous executors)."
 start_executor!(::AbstractExecutor) = nothing
 
+"Start executor-owned workers with an optional telemetry observer for counters."
+start_executor!(ex::AbstractExecutor, telemetry) = start_executor!(ex)
+
 "Stop executor-owned workers (no-op for synchronous executors)."
 stop_executor!(::AbstractExecutor) = nothing
 
@@ -164,10 +167,38 @@ export stop!
 struct NullLogger <: AbstractLogger end
 @inline log!(::NullLogger, ::Severity, ::String) = nothing
 
-"""Default error handler — never exposes internals (OWASP safe)."""
-struct DefaultCatcher <: AbstractCatcher end
-@inline function intercept(::DefaultCatcher, ::Exception, _)
-    fail(500, "Internal Server Error")
+"""
+    DefaultCatcher(logger::AbstractLogger=NullLogger())
+
+Default error handler: logs the exception through `logger` at `Error` level (a
+no-op with the default `NullLogger`) and answers `500 Internal Server Error`
+without exposing internals. `Server(; logger=...)` and `Application(; logger=...)`
+wire that logger into the default catcher automatically; pass a custom catcher
+to change the behavior.
+"""
+struct DefaultCatcher{L <: AbstractLogger} <: AbstractCatcher
+    logger :: L
+end
+
+DefaultCatcher() = DefaultCatcher{NullLogger}(NullLogger())
+
+function intercept(c::DefaultCatcher, err::Exception, req)
+    logger = c.logger
+    if !(logger isa NullLogger)
+        msg = try
+            detail = _escape_log_field(sprint(showerror, err))
+            if req === nothing
+                "Ciro handler error: " * detail
+            else
+                target = _escape_log_field(string(req.method, " ", req.target))
+                "Ciro handler error on " * target * ": " * detail
+            end
+        catch
+            "Ciro handler error"
+        end
+        log!(logger, Error, msg)
+    end
+    return fail(500, "Internal Server Error")
 end
 
 export NullLogger, DefaultCatcher

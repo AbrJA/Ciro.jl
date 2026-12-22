@@ -13,6 +13,13 @@ Workers are ordinary Julia tasks, so run the server with more threads than
 `nworkers` (for example `julia --threads=4` with `nworkers=2`) to reserve
 capacity for handlers. `shed_count`/`pending_count` expose the executor's
 counters for metrics and tests.
+
+!!! note
+    Handlers run to completion: 0.1.0 has no handler cancellation or per-handler
+    timeout, and `stop_executor!` does not wait for running handlers (only
+    queued jobs are drained with 503). `Server`'s `stream_timeout_ms` bounds
+    streaming responses and `shutdown_timeout` bounds connection draining, not
+    running handler tasks. Enforce timeouts inside handlers for external calls.
 """
 struct AsyncJob
     handler :: Any
@@ -29,6 +36,7 @@ mutable struct AsyncExecutor <: AbstractExecutor
     shed        :: Threads.Atomic{Int}
     nworkers    :: Int
     workers     :: Vector{Task}
+    telemetry   :: Union{Nothing,AbstractTelemetry}
 end
 
 _jobs_channel() = Channel{AsyncJob}(Inf)
@@ -38,18 +46,36 @@ function AsyncExecutor(; worker_threads::Int=2, max_pending::Int=256)
     max_pending > 0 || throw(ArgumentError("max_pending must be positive"))
     return AsyncExecutor(_jobs_channel(), Threads.Atomic{Bool}(false),
                          Threads.Atomic{Int}(0), max_pending,
-                         Threads.Atomic{Int}(0), worker_threads, Task[])
+                         Threads.Atomic{Int}(0), worker_threads, Task[], nothing)
 end
 
 isasync(::AsyncExecutor)::Bool = true
 
 "Number of requests shed with 503 since startup."
 shed_count(ex::AsyncExecutor)::Int = ex.shed[]
+shed_count(::AbstractExecutor)::Int = 0
 
 "Number of handlers queued or running."
 pending_count(ex::AsyncExecutor)::Int = ex.pending[]
+pending_count(::AbstractExecutor)::Int = 0
 
-function start_executor!(ex::AsyncExecutor)
+@inline function _telemetry_pending!(ex::AsyncExecutor, delta::Int)
+    t = ex.telemetry
+    t === nothing && return
+    telemetry_active(t) || return
+    telemetry_pending!(t, delta)
+    return
+end
+
+@inline function _telemetry_shed!(ex::AsyncExecutor)
+    t = ex.telemetry
+    t === nothing && return
+    telemetry_active(t) || return
+    telemetry_shed!(t)
+    return
+end
+
+function _start_async_executor!(ex::AsyncExecutor)
     ex.running[] && return ex
     jobs = _jobs_channel()
     ex.jobs = jobs
@@ -57,6 +83,13 @@ function start_executor!(ex::AsyncExecutor)
     ex.running[] = true
     ex.workers = [Threads.@spawn _async_worker(ex, jobs) for _ in 1:ex.nworkers]
     return ex
+end
+
+start_executor!(ex::AsyncExecutor) = _start_async_executor!(ex)
+
+function start_executor!(ex::AsyncExecutor, telemetry::AbstractTelemetry)
+    ex.telemetry = telemetry isa NullTelemetry ? nothing : telemetry
+    return _start_async_executor!(ex)
 end
 
 """Stop accepting jobs and close the queue. Running handlers are not awaited;
@@ -74,7 +107,9 @@ function stop_executor!(ex::AsyncExecutor)
         end
         reply = job.reply
         Threads.atomic_sub!(ex.pending, 1)
+        _telemetry_pending!(ex, -1)
         Threads.atomic_add!(ex.shed, 1)
+        _telemetry_shed!(ex)
         try
             Base.invokelatest(reply, _shed_response())
         catch
@@ -107,6 +142,7 @@ function _async_worker(ex::AsyncExecutor, jobs::Channel)
                               ctx.request)
         end
         Threads.atomic_sub!(ex.pending, 1)
+        _telemetry_pending!(ex, -1)
         try
             Base.invokelatest(reply, response)
         catch
@@ -122,6 +158,7 @@ end
 function _submit_async!(ex::AsyncExecutor, catcher, handler, ctx::RequestContext, reply)
     if !ex.running[]
         Threads.atomic_add!(ex.shed, 1)
+        _telemetry_shed!(ex)
         reply(_shed_response())
         return false
     end
@@ -129,6 +166,7 @@ function _submit_async!(ex::AsyncExecutor, catcher, handler, ctx::RequestContext
     if queued > ex.max_pending
         Threads.atomic_sub!(ex.pending, 1)
         Threads.atomic_add!(ex.shed, 1)
+        _telemetry_shed!(ex)
         reply(_shed_response())
         return false
     end
@@ -138,9 +176,11 @@ function _submit_async!(ex::AsyncExecutor, catcher, handler, ctx::RequestContext
         err isa InvalidStateException || rethrow()
         Threads.atomic_sub!(ex.pending, 1)
         Threads.atomic_add!(ex.shed, 1)
+        _telemetry_shed!(ex)
         reply(_shed_response())
         return false
     end
+    _telemetry_pending!(ex, 1)
     return true
 end
 

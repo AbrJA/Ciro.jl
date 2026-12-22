@@ -74,9 +74,17 @@ const _SHED_503_BYTES = let
     buf
 end
 
+@inline function _telemetry_connection!(io::AbstractIO, delta::Int)
+    t = io_telemetry(io)
+    telemetry_active(t) || return
+    telemetry_connection!(t, delta)
+    return
+end
+
 @inline function _report_shed(io::AbstractIO)
     t = io_telemetry(io)
     telemetry_active(t) || return
+    telemetry_shed!(t)
     telemetry_response!(t, Methods.UNKNOWN, "", 503, length(_SHED_503_BYTES), 0.0)
     return
 end
@@ -251,6 +259,7 @@ function io_release(io::UringIO, st::HTTPConn)
     delete!(io.states, st.handle.ptr)
     release!(io.conn_pool, st.handle)
     Threads.atomic_sub!(io.server.runtime.conn_count, 1)
+    _telemetry_connection!(io, -1)
     if length(io.free) < _MAX_POOLED_STATES
         _shrink_buffers!(st)
         push!(io.free, st)
@@ -436,6 +445,7 @@ function _on_accept(io::UringIO, client_fd::Cint)
         _shed_connection(io, client_fd)
         return
     end
+    _telemetry_connection!(io, 1)
 
     c = acquire!(io.conn_pool)
     st = isempty(io.free) ? HTTPConn(c; max_headers=io.cfg.max_headers) : pop!(io.free)

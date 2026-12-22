@@ -5,6 +5,13 @@ using PicoHTTPParser
 
 const _status = Ciro.Interface.status
 
+mutable struct CatcherLogger <: AbstractLogger
+    messages :: Vector{Tuple{Severity,String}}
+end
+CatcherLogger() = CatcherLogger(Tuple{Severity,String}[])
+Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
+    (push!(l.messages, (level, msg)); nothing)
+
 @testset "Interface" begin
 
     @testset "Methods" begin
@@ -371,6 +378,27 @@ const _status = Ciro.Interface.status
         # Body must NOT contain exception message (OWASP)
         resp = intercept(catcher, ErrorException("secret token: xyz123"), nothing)
         @test !contains(String(resp.body), "xyz123")
+
+        # Optional error logging through the catcher's logger.
+        logger = CatcherLogger()
+        logging_catcher = DefaultCatcher(logger)
+        req = Request("GET", "/boom\"x")
+        resp = intercept(logging_catcher, ErrorException("secret token: xyz123"), req)
+        @test resp.status == 500
+        @test !contains(String(resp.body), "xyz123")
+        @test length(logger.messages) == 1
+        level, msg = logger.messages[1]
+        @test level == Error
+        @test occursin("Ciro handler error on GET /boom\\\"x", msg)
+        @test occursin("secret token: xyz123", msg)
+
+        # Server wires its logger into the default catcher automatically.
+        router = Trie()
+        slogger = CatcherLogger()
+        server = Server(; router, logger=slogger)
+        @test server.catcher isa DefaultCatcher{CatcherLogger}
+        @test intercept(server.catcher, ErrorException("boom"), req).status == 500
+        @test length(slogger.messages) == 1
     end
 
     @testset "query_params - various edge cases" begin
