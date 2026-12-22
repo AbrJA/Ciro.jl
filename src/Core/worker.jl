@@ -170,7 +170,7 @@ end
 
 io_config(io::UringIO)          = io.cfg
 io_running(io::UringIO)::Bool   = io.server.runtime.running[]
-io_acquire_buffer(io::UringIO)  = acquire!(io.buf_pool)
+io_acquire_buffer(io::UringIO, ::HTTPConn) = acquire!(io.buf_pool)
 
 function io_read(io::UringIO, st::HTTPConn)::Int
     if queue_read_reuse!(io.engine, st.handle) != 0
@@ -308,9 +308,9 @@ end
 
 # Worker startup
 
-function _start_workers(server::Server, queue_depth::Int, nworkers::Int)
-    if server.config.backend === :sockets
-        return _start_sockets_workers(server, nworkers)
+function _start_workers(server::Server, queue_depth::Int, nworkers::Int, backend::Symbol)
+    if backend === :sockets
+        return _start_sockets_workers(server)
     end
     return _start_uring_workers(server, queue_depth, nworkers)
 end

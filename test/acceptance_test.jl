@@ -174,6 +174,34 @@ function _julia_request(port::Integer, data::AbstractString; full::Bool=false)
     end
 end
 
+"""Wait until a server accepts TCP connections (portable Julia Sockets client)."""
+function _wait_ready_julia(port::Integer; timeout::Float64=10.0)
+    deadline = time() + timeout
+    while time() < deadline
+        sock = try
+            Sockets.connect(Sockets.IPv4("127.0.0.1"), port)
+        catch
+            sleep(0.05)
+            continue
+        end
+        close(sock)
+        return
+    end
+    error("server did not become ready on port $port")
+end
+
+"""Read one Content-Length response from a libuv socket."""
+function _julia_read_response(sock; expect_body::Bool=true)
+    head = readuntil(sock, "\r\n\r\n")
+    isempty(head) && return ""
+    head_str = String(head)
+    expect_body || return head_str
+    m = match(r"(?i)content-length:\s*(\d+)", head_str)
+    n = m === nothing ? 0 : parse(Int, m.captures[1])
+    n == 0 && return head_str
+    return head_str * String(read(sock, n))
+end
+
 """Send a full request on a fresh connection and read one response."""
 function roundtrip(port::Integer, data::AbstractString; timeout::Float64=2.0, expect_body::Bool=true)
     c = TestClient(port; timeout)
@@ -1129,5 +1157,119 @@ end
         finally
             _kill_server(proc)
         end
+    end
+end
+
+# Portable sockets-backend acceptance: runs on Windows/macOS/Linux without the
+# native io_uring library, using Julia's libuv Sockets client.
+@testset "Portable sockets acceptance" begin
+    port = 20000 + (getpid() % 20000) + 100
+    proc = _start_server(port; extra=", backend=:sockets")
+    try
+        _wait_ready_julia(port)
+
+        req(data) = _julia_request(port, data; full=true)
+
+        r = req("GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        @test startswith(r, "HTTP/1.1 200")
+        @test occursin("hello", r)
+        @test startswith(req("GET /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                         "HTTP/1.1 404")
+        r405 = req("DELETE /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        @test startswith(r405, "HTTP/1.1 405")
+        @test occursin("Allow:", r405)
+
+        # RFC 9110/9112 request checks on the portable backend
+        @test startswith(req("GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n"), "HTTP/1.1 400")
+        @test startswith(req("GET /hello HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: close\r\n\r\n"),
+                         "HTTP/1.1 400")
+        r = req("GET http://example.com/hello?x=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        @test startswith(r, "HTTP/1.1 200")
+        @test occursin("hello", r)
+        @test startswith(req("GET /hello#frag HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                         "HTTP/1.1 400")
+        r = req("OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        @test startswith(r, "HTTP/1.1 200")
+        @test occursin("Allow:", r)
+        @test startswith(req("GET * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                         "HTTP/1.1 400")
+        @test startswith(req("TRACE /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                         "HTTP/1.1 501")
+        @test startswith(req("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"),
+                         "HTTP/1.1 501")
+        @test startswith(req("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\nConnection: close\r\n\r\n0\r\n\r\n"),
+                         "HTTP/1.1 400")
+
+        # no-content statuses and HEAD
+        r = req("GET /nocontent HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        @test startswith(r, "HTTP/1.1 204")
+        @test !occursin("Content-Length", r)
+        r = req("GET /notmodified HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        @test startswith(r, "HTTP/1.1 304")
+        @test !occursin("Content-Length", r)
+        r = req("HEAD /explicit-head HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        @test startswith(r, "HTTP/1.1 200")
+        @test occursin("Content-Length: 9", r)
+        @test !occursin("HEAD-body", r)
+
+        # chunked request body
+        r = req("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+        @test startswith(r, "HTTP/1.1 200")
+        @test endswith(r, "hello")
+
+        # keep-alive: two requests on one connection
+        sock = Sockets.connect(Sockets.IPv4("127.0.0.1"), port)
+        try
+            write(sock, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+            flush(sock)
+            r1 = _julia_read_response(sock)
+            write(sock, "GET /head HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            flush(sock)
+            r2 = _julia_read_response(sock)
+            @test startswith(r1, "HTTP/1.1 200")
+            @test occursin("hello", r1)
+            @test startswith(r2, "HTTP/1.1 200")
+            @test occursin("content", r2)
+        finally
+            close(sock)
+        end
+    finally
+        _kill_server(proc)
+    end
+
+    # Streaming/SSE on the sockets backend with AsyncExecutor
+    stream_port = port + 1
+    sproc = _start_server(stream_port; threads=4,
+        extra=", executor=AsyncExecutor(worker_threads=2, max_pending=8), backend=:sockets")
+    try
+        _wait_ready_julia(stream_port)
+        r = _julia_request(stream_port,
+            "GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"; full=true)
+        @test startswith(r, "HTTP/1.1 200")
+        @test occursin("Transfer-Encoding: chunked", r)
+        @test count("chunk\r\n", r) == 3
+        @test endswith(r, "0\r\n\r\n")
+        r = _julia_request(stream_port,
+            "GET /events HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"; full=true)
+        @test startswith(r, "HTTP/1.1 200")
+        @test occursin("event: tick", r)
+    finally
+        _kill_server(sproc)
+    end
+
+    # In-process sockets server: graceful stop! drains and returns
+    drain_port = port + 2
+    drouter = Trie()
+    get!(drouter, "/hello", _ -> text("hello"))
+    dserver = Server(; router=drouter, port=drain_port, backend=:sockets)
+    dtask = Threads.@spawn start!(dserver; nworkers=1)
+    try
+        _wait_ready_julia(drain_port)
+        stop!(dserver)
+        @test timedwait(() -> istaskdone(dtask), 8.0) == :ok
+        @test !dserver.runtime.running[]
+    finally
+        stop!(dserver)
+        timedwait(() -> istaskdone(dtask), 5.0)
     end
 end

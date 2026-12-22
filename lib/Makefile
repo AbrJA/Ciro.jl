@@ -18,7 +18,9 @@ LIB     := ciro.so
 
 # Compiler flags
 CFLAGS_COMMON := -fPIC -std=c11 -Wall -Wextra -Wpedantic
-CFLAGS_RELEASE := -O3 -march=native -DNDEBUG
+# BinaryBuilder builds for a generic target: pass ARCH_FLAGS= to drop -march=native.
+ARCH_FLAGS    ?= -march=native
+CFLAGS_RELEASE := -O3 -DNDEBUG $(ARCH_FLAGS)
 CFLAGS_DEBUG   := -O0 -g3 -fsanitize=address,undefined
 
 # liburing linkage

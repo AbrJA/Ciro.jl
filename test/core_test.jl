@@ -1,6 +1,7 @@
 using Test
 using Ciro
 using PicoHTTPParser
+using Sockets
 
 @testset "Core" begin
 
@@ -442,6 +443,24 @@ using PicoHTTPParser
         req = PicoHTTPParser.parse_request(raw)
         resp = Ciro.Core._dispatch(server, req)
         @test resp.status == 200
+    end
+
+    @testset "Backend selection (:auto)" begin
+        router = Trie()
+        @test Server(; router).config.backend === :auto
+        @test Server(; router, backend=:sockets).config.backend === :sockets
+        @test_throws ArgumentError Server(; router, backend=:bogus)
+        @test Ciro.Core._resolve_backend(:sockets) === :sockets
+        expected = Ciro.Backend.io_uring_available() ? :uring : :sockets
+        @test Ciro.Core._resolve_backend(:auto) === expected
+        @test io_uring_available() === (Sys.islinux() && isfile(Ciro.Backend._LIB))
+        if Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
+            @test Ciro.Core._resolve_backend(:uring) === :uring
+        else
+            @test_throws ErrorException Ciro.Core._resolve_backend(:uring)
+        end
+        @test Ciro.Core._resolve_listen_addr("127.0.0.1") == Sockets.IPv4("127.0.0.1")
+        @test Ciro.Core._resolve_listen_addr("localhost") isa Sockets.IPAddr
     end
 
     @testset "Host validation" begin

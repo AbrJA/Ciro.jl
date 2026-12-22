@@ -41,7 +41,8 @@
 
 - 🟣 Julia **1.10+**
 - 🐧 For the io_uring backend: Linux **5.19+**, liburing headers, a C compiler
-- 🍎🪟 The Sockets backend needs **no native dependencies**
+- 🍎🪟 The Sockets backend needs **no native dependencies** and is selected
+  automatically on Windows/macOS (`backend=:auto`, the default)
 
 ```bash
 # Ubuntu/Debian
@@ -57,7 +58,8 @@ using Pkg
 Pkg.add(url="https://github.com/AbrJA/Ciro.jl")
 ```
 
-Build the native backend (needed for `backend=:uring`):
+Build the native backend (needed for `backend=:uring`; skipped on Windows/macOS,
+where `backend=:auto` uses the portable Sockets backend):
 
 ```bash
 cd lib && make
@@ -74,7 +76,8 @@ router = Trie()
 get!(router, "/health",  ctx -> json("""{"status":"healthy"}"""))
 post!(router, "/predict", ctx -> json("""{"prediction":0.42}"""))
 
-# io_uring (default) on Linux; use backend=:sockets anywhere else
+# backend=:auto picks io_uring on Linux (when lib/ciro.so is built) and the
+# portable Sockets backend everywhere else (Windows, macOS, ...).
 server = Server(; router, port=8080)
 start!(server)
 ```
@@ -101,7 +104,7 @@ Everything is validated at construction, so configuration errors are **startup e
 ```julia
 Server(;
     router,
-    backend           = :uring,       # :uring (Linux) or :sockets (portable)
+    backend           = :auto,        # :auto (uring on Linux + lib, else sockets), :uring, :sockets
     host              = "0.0.0.0",
     port              = 8080,
     backlog           = 8192,
@@ -313,9 +316,12 @@ real servers over sockets for both backends.
 
 ## ⚠️ Status & Limitations
 
-- 🐧 io_uring is **Linux-only**; use `backend=:sockets` elsewhere. The Sockets backend
-  uses a single accept loop (ignores `nworkers`), blocking writes without a send
-  timeout, and IP-literal hosts only.
+- 🐧 io_uring is **Linux-only**. `backend=:auto` (the default) uses io_uring on
+  Linux when `lib/ciro.so` is present and the portable Sockets backend elsewhere
+  (Windows, macOS, Linux without the native library); force one with
+  `backend=:uring` / `backend=:sockets`. The Sockets backend uses a single accept
+  loop (ignores `nworkers`), blocking writes without a send timeout, and resolves
+  IP literals or hostnames (preferring IPv4).
 - 🛑 **SIGTERM cannot be intercepted** by Julia code (the runtime swallows it). Stop with
   `stop!` from another task, or SIGINT: systemd `KillSignal=SIGINT`, Docker
   `docker stop --signal=SIGINT`.

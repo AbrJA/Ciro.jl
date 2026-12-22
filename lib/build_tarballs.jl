@@ -8,14 +8,15 @@ name = "Ciro"
 version = v"0.1.0"
 
 sources = [
-    DirectorySource("./lib"),
+    DirectorySource(@__DIR__),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir
-make install prefix=${prefix} DLEXT=${dlext} CC=${CC}
+make install prefix=${prefix} DLEXT=${dlext} CC=${CC} ARCH_FLAGS=
 """
 
+# io_uring is Linux-only; Windows/macOS use the pure-Julia Sockets backend.
 platforms = supported_platforms(; exclude = p -> !Sys.islinux(p))
 
 products = [

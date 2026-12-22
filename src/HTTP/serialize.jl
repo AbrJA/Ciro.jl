@@ -63,7 +63,7 @@ function serialize_response!(buf::Vector{UInt8}, response::Response;
         headers_len += sizeof(k) + 2 + sizeof(v) + 2  # "key: value\r\n"
     end
     if close
-        headers_len += 10 + 5 + 2  # "Connection: close\r\n"
+        headers_len += sizeof("Connection: close\r\n")
     end
 
     has_cl = hasheader(response, "Content-Length")
@@ -152,10 +152,10 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
     date_str = has_date ? "" : _http_date()
 
     if chunked
-        headers_len += 18 + 2   # "Transfer-Encoding: chunked\r\n"
+        headers_len += sizeof("Transfer-Encoding: chunked\r\n")
     end
     if close && !has_connection
-        headers_len += 10 + 5 + 2   # "Connection: close\r\n"
+        headers_len += sizeof("Connection: close\r\n")
     end
     if !has_date
         headers_len += 6 + sizeof(date_str) + 2

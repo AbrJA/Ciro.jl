@@ -7,6 +7,7 @@ mutable struct SocketsEntry
     wrote    :: Int          # bytes of the last response written synchronously
     released :: Bool
     reply    :: Channel{_Outbound}  # async replies/chunks; closed to wake the task
+    wbuf     :: Vector{UInt8}       # per-connection response scratch
 end
 
 mutable struct SocketsIO{S <: Server} <: AbstractIO
@@ -33,7 +34,8 @@ end
 
 io_config(io::SocketsIO)        = io.cfg
 io_running(io::SocketsIO)::Bool = io.server.runtime.running[]
-io_acquire_buffer(::SocketsIO)  = Vector{UInt8}(undef, 4096)
+io_acquire_buffer(io::SocketsIO, st::HTTPConn) =
+    io.entries[objectid(st.handle)].wbuf
 
 # The connection task is already blocked in `readavailable`; arming is a no-op.
 function io_read(::SocketsIO, st::HTTPConn)::Int
@@ -223,7 +225,7 @@ function _sockets_accept_loop(io::SocketsIO)
         st.inflight = :read
 
         id = objectid(sock)
-        entry = SocketsEntry(sock, 0, false, Channel{_Outbound}(1))
+        entry = SocketsEntry(sock, 0, false, Channel{_Outbound}(1), UInt8[])
         io.states[id] = st
         io.entries[id] = entry
         @async _sockets_connection(io, st, entry)
@@ -261,14 +263,23 @@ function _sockets_drain_loop(io::SocketsIO)
     return
 end
 
-function _start_sockets_workers(server::Server, nworkers::Int)
-    nworkers > 1 && log!(server.logger, Warn,
-        "sockets backend ignores nworkers=$nworkers (single accept loop)")
-    addr = try
-        parse(Sockets.IPAddr, server.config.host)
+"""Resolve a listen host: an IP literal directly, or a hostname preferring IPv4."""
+function _resolve_listen_addr(host::AbstractString)
+    try
+        return parse(Sockets.IPAddr, host)
     catch
-        error("sockets backend requires an IP-literal host, got $(server.config.host)")
     end
+    for T in (Sockets.IPv4, Sockets.IPv6)
+        try
+            return Sockets.getaddrinfo(String(host), T)
+        catch
+        end
+    end
+    error("sockets backend could not resolve host $(repr(host))")
+end
+
+function _start_sockets_workers(server::Server)
+    addr = _resolve_listen_addr(server.config.host)
     listener = try
         Sockets.listen(addr, server.config.port; backlog=server.config.backlog)
     catch e

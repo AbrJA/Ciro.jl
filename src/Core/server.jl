@@ -22,7 +22,7 @@ struct ServerConfig
 end
 
 function ServerConfig(;
-    backend::Symbol             = :uring,
+    backend::Symbol             = :auto,
     host::AbstractString        = "0.0.0.0",
     port::Int                   = 8080,
     backlog::Int                = 8192,
@@ -35,8 +35,8 @@ function ServerConfig(;
     shutdown_timeout::Float64   = 5.0,
 )
     host_str = String(host)
-    backend in (:uring, :sockets) ||
-        throw(ArgumentError("backend must be :uring or :sockets, got :$backend"))
+    backend in (:auto, :uring, :sockets) ||
+        throw(ArgumentError("backend must be :auto, :uring or :sockets, got :$backend"))
     isempty(host_str) && throw(ArgumentError("host must not be empty"))
     1 <= port <= 65535 || throw(ArgumentError("port must be in 1:65535, got $port"))
     backlog > 0 || throw(ArgumentError("backlog must be positive, got $backlog"))
@@ -83,7 +83,7 @@ function Server(;
     catcher::AbstractCatcher    = DefaultCatcher(),
     executor::AbstractExecutor  = SyncExecutor(),
     telemetry::AbstractTelemetry = NullTelemetry(),
-    backend::Symbol             = :uring,
+    backend::Symbol             = :auto,
     host::AbstractString        = "0.0.0.0",
     port::Int                   = 8080,
     backlog::Int                = 8192,
@@ -112,8 +112,24 @@ function _effective_nworkers(executor::AbstractExecutor, nworkers::Int, nthreads
     return nthreads - 1
 end
 
+"""Resolve `:auto` to the best backend for this platform: io_uring on Linux when
+the native library is loaded, the portable Sockets backend everywhere else."""
+function _resolve_backend(backend::Symbol)::Symbol
+    if backend === :auto
+        return Backend.io_uring_available() ? :uring : :sockets
+    end
+    if backend === :uring
+        Sys.islinux() ||
+            error("io_uring backend is Linux-only; use backend=:sockets or backend=:auto")
+        Backend._LIB_AVAILABLE[] ||
+            error("Ciro: native library not found at $(Backend._LIB). " *
+                  "Compile with: cd lib && make (or use backend=:sockets)")
+    end
+    return backend
+end
+
 """
-    start!(server; queue_depth=4096, nworkers=nthreads())
+    start!(server; queue_depth=4096, nworkers=0)
 
 Start the server. Blocks until [`stop!`](@ref) is called or an interrupt
 (SIGINT / Ctrl-C) is received. Shutdown is graceful: accepting stops
@@ -121,25 +137,39 @@ immediately, in-flight writes are flushed, idle keep-alive connections are
 closed, and workers exit once every connection is released (or after
 `config.shutdown_timeout` seconds).
 
+`nworkers` defaults to `nthreads()` for `:uring` and `1` for `:sockets` (the
+Sockets backend uses a single accept loop and ignores `nworkers`). With
+`backend=:auto`, io_uring is chosen on Linux when `lib/ciro.so` is present and
+the portable Sockets backend is used otherwise.
+
 !!! note
     SIGTERM cannot be intercepted by ordinary Julia code; send SIGINT instead
     (`docker stop --signal=SIGINT`, systemd `KillSignal=SIGINT`) or call
     [`stop!`](@ref) from another task.
 """
-function start!(server::Server; queue_depth::Int=4096, nworkers::Int=nthreads())
+function start!(server::Server; queue_depth::Int=4096, nworkers::Int=0)
+    backend = _resolve_backend(server.config.backend)
     freeze!(server.router)
     server.runtime.running[] = true
-    requested = nworkers
-    nworkers = _effective_nworkers(server.executor, nworkers, nthreads())
-    if nworkers != requested
+    nworkers == 0 && (nworkers = backend === :uring ? nthreads() : 1)
+    if backend === :uring
+        requested = nworkers
+        nworkers = _effective_nworkers(server.executor, nworkers, nthreads())
+        if nworkers != requested
+            log!(server.logger, Warn,
+                 "async executor: reducing nworkers from $requested to $nworkers so a " *
+                 "thread stays free for handlers (run Julia with more threads than workers)")
+        end
+    elseif nworkers > 1
         log!(server.logger, Warn,
-             "async executor: reducing nworkers from $requested to $nworkers so a " *
-             "thread stays free for handlers (run Julia with more threads than workers)")
+             "sockets backend ignores nworkers=$nworkers (single accept loop)")
+        nworkers = 1
     end
     start_executor!(server.executor)
-    log!(server.logger, Info, "Ciro starting on $(server.config.host):$(server.config.port)")
+    log!(server.logger, Info,
+         "Ciro starting on $(server.config.host):$(server.config.port) (backend=:$backend)")
     try
-        _start_workers(server, queue_depth, nworkers)
+        _start_workers(server, queue_depth, nworkers, backend)
     catch e
         e isa InterruptException || rethrow(e)
     finally

@@ -8,7 +8,8 @@ portable sockets fallback, zero-copy request views, and type-stable routing.
 Ciro.jl is designed for serving machine learning models with maximum throughput
 and minimum latency. It provides:
 
-- **io_uring backend** for kernel-level async I/O, plus a portable `Sockets` backend
+- **io_uring backend** for kernel-level async I/O, plus a portable `Sockets`
+  backend (auto-selected on Windows/macOS via `backend=:auto`)
 - **Thread-per-core architecture** with `SO_REUSEPORT`
 - **Async executor** so slow handlers (model inference) never block the event loop
 - **Streaming and SSE** with chunked framing and backpressure

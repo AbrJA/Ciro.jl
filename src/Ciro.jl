@@ -33,7 +33,7 @@ using .Interface
 using .Core
 using .Router
 using .Runtime
-using .Backend: IOUringBackend
+using .Backend: IOUringBackend, io_uring_available
 import PicoHTTPParser
 
 # Public API
@@ -64,7 +64,7 @@ export isasync, start_executor!, stop_executor!
 export AbstractTelemetry, NullTelemetry, ServerMetrics, AccessLog
 export telemetry_request!, telemetry_response!, telemetry_read!, telemetry_exception!
 export telemetry_active, telemetry_capture_path, metrics_snapshot
-export IOUringBackend
+export IOUringBackend, io_uring_available
 export NullLogger, DefaultCatcher
 export Severity, Debug, Info, Warn, Error, Fatal
 export log!, intercept, start_backend!, stop_backend!

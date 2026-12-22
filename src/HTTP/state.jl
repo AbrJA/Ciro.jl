@@ -240,7 +240,7 @@ function http_stream_begin(io::AbstractIO, st::HTTPConn, stream::Stream,
     st.deadline = 0.0
     st.phase = :streaming
 
-    out = io_acquire_buffer(io)
+    out = io_acquire_buffer(io, st)
     n = serialize_head!(out, stream.status, stream.headers,
                         st.stream_chunked, st.close_after)
     st.t_status = stream.status
@@ -269,7 +269,7 @@ function http_stream_chunk(io::AbstractIO, st::HTTPConn, bytes::Vector{UInt8},
         return
     end
     st.stream_ack = ack
-    out = io_acquire_buffer(io)
+    out = io_acquire_buffer(io, st)
     n = st.stream_chunked ? serialize_chunk!(out, bytes) : serialize_raw!(out, bytes)
     if io_write(io, st, out, n) != 0
         http_finalize(io, st)
@@ -290,7 +290,7 @@ function http_stream_end(io::AbstractIO, st::HTTPConn)
     st.stream_final = true
 
     if st.stream_chunked && !st.stream_head
-        out = io_acquire_buffer(io)
+        out = io_acquire_buffer(io, st)
         n = serialize_last_chunk!(out)
         if io_write(io, st, out, n) != 0
             http_finalize(io, st)
@@ -618,7 +618,7 @@ const _CONTINUE_BYTES = Vector{UInt8}(codeunits("HTTP/1.1 100 Continue\r\n\r\n")
 
 """Queue the interim `100 Continue` so the client starts sending the body."""
 function _queue_continue(io::AbstractIO, st::HTTPConn)::Bool
-    out = io_acquire_buffer(io)
+    out = io_acquire_buffer(io, st)
     n = length(_CONTINUE_BYTES)
     length(out) < n && resize!(out, n)
     copyto!(out, 1, _CONTINUE_BYTES, 1, n)
@@ -766,7 +766,7 @@ end
 
 """Serialize and queue a response. Returns `false` if it could not be queued."""
 function _queue_response(io::AbstractIO, st::HTTPConn, response::Response)
-    out_buf = io_acquire_buffer(io)
+    out_buf = io_acquire_buffer(io, st)
     nbytes = serialize_response!(out_buf, response; close = st.close_after,
                                  head = st.stream_head)
 
