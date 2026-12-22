@@ -23,29 +23,54 @@ const _DATE_SEC      = Threads.Atomic{Int}(0)
     return _DATE_STR[]
 end
 
+"1xx, 204, 304 and 205 responses have no content (RFC 9110 §6.4.1, §15.3.6)."
+@inline _status_has_no_content(code::Int)::Bool =
+    (100 <= code < 200) || code == 204 || code == 304 || code == 205
+
+"A server MUST NOT send Content-Length in 1xx or 204 responses (RFC 9110 §8.6)."
+@inline _status_forbids_content_length(code::Int)::Bool =
+    (100 <= code < 200) || code == 204
+
+"Whether a Content-Length header may be generated automatically (not 1xx/204/304)."
+@inline _status_auto_content_length(code::Int)::Bool =
+    !((100 <= code < 200) || code == 204 || code == 304)
+
 """
-    serialize_response!(buf::Vector{UInt8}, response::Response) -> Int
+    serialize_response!(buf::Vector{UInt8}, response::Response;
+                        close::Bool=false, head::Bool=false) -> Int
 
 Serialize HTTP response into pre-allocated buffer. Returns bytes written.
-Zero-allocation for the common path (status line is a const String).
+The body may be an `AbstractString` or an `AbstractVector{UInt8}`; bytes are
+copied straight into `buf`. With `close=true` any user `Connection` header is
+replaced by `Connection: close`. With `head=true` the body is suppressed while
+its length still frames the headers, as required for HEAD.
 """
-function serialize_response!(buf::Vector{UInt8}, response::Response)::Int
-    sl = status(response.status)
+function serialize_response!(buf::Vector{UInt8}, response::Response;
+                             close::Bool=false, head::Bool=false)::Int
+    code = response.status
+    sl = status(code)
     sl_len = sizeof(sl)
 
     body_data = response.body
-    body_len = length(body_data)
+    no_content = _status_has_no_content(code)
+    forbid_cl = _status_forbids_content_length(code)
+    body_len = no_content ? 0 : _body_length(body_data)
 
     headers_len = 0
     for (k, v) in response.headers
+        close && hdr_key_eq_ci(k, "connection") && continue
+        forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         headers_len += sizeof(k) + 2 + sizeof(v) + 2  # "key: value\r\n"
+    end
+    if close
+        headers_len += sizeof("Connection: close\r\n")
     end
 
     has_cl = hasheader(response, "Content-Length")
     has_date = hasheader(response, "Date")
     date_str = has_date ? "" : _http_date()
 
-    if !has_cl
+    if !has_cl && _status_auto_content_length(code)
         headers_len += 16 + _ndigits(body_len) + 2  # "Content-Length: N\r\n"
     end
     if !has_date
@@ -62,13 +87,19 @@ function serialize_response!(buf::Vector{UInt8}, response::Response)::Int
     cursor = _write_str!(buf, cursor, sl)
 
     for (k, v) in response.headers
+        close && hdr_key_eq_ci(k, "connection") && continue
+        forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         cursor = _write_str!(buf, cursor, k)
         cursor = _write_lit!(buf, cursor, ": ")
         cursor = _write_str!(buf, cursor, v)
         cursor = _write_lit!(buf, cursor, "\r\n")
     end
 
-    if !has_cl
+    if close
+        cursor = _write_lit!(buf, cursor, "Connection: close\r\n")
+    end
+
+    if !has_cl && _status_auto_content_length(code)
         cursor = _write_lit!(buf, cursor, "Content-Length: ")
         cursor = _write_int!(buf, cursor, body_len)
         cursor = _write_lit!(buf, cursor, "\r\n")
@@ -82,11 +113,8 @@ function serialize_response!(buf::Vector{UInt8}, response::Response)::Int
 
     cursor = _write_lit!(buf, cursor, "\r\n")
 
-    if body_len > 0
-        GC.@preserve body_data begin
-            unsafe_copyto!(pointer(buf, cursor), pointer(body_data), body_len)
-        end
-        cursor += body_len
+    if !no_content && !head && body_len > 0
+        cursor = _write_body!(buf, cursor, body_data)
     end
 
     return cursor - 1  # bytes written
@@ -106,25 +134,28 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
                          chunked::Bool, close::Bool)::Int
     sl = status(code)
     sl_len = sizeof(sl)
+    chunked = chunked && !_status_has_no_content(code)
+    forbid_cl = _status_forbids_content_length(code)
 
     headers_len = 0
     for (k, v) in headers
+        forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         headers_len += sizeof(k) + 2 + sizeof(v) + 2
     end
 
     has_date = false
     has_connection = false
     for (k, _) in headers
-        k == "Date" && (has_date = true)
-        k == "Connection" && (has_connection = true)
+        hdr_key_eq_ci(k, "date") && (has_date = true)
+        hdr_key_eq_ci(k, "connection") && (has_connection = true)
     end
     date_str = has_date ? "" : _http_date()
 
     if chunked
-        headers_len += 18 + 2   # "Transfer-Encoding: chunked\r\n"
+        headers_len += sizeof("Transfer-Encoding: chunked\r\n")
     end
     if close && !has_connection
-        headers_len += 10 + 5 + 2   # "Connection: close\r\n"
+        headers_len += sizeof("Connection: close\r\n")
     end
     if !has_date
         headers_len += 6 + sizeof(date_str) + 2
@@ -138,6 +169,7 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
     cursor = _write_str!(buf, cursor, sl)
 
     for (k, v) in headers
+        forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         cursor = _write_str!(buf, cursor, k)
         cursor = _write_lit!(buf, cursor, ": ")
         cursor = _write_str!(buf, cursor, v)
@@ -202,19 +234,41 @@ end
 
 # Zero-copy write helpers
 
-@inline function _write_str!(buf::Vector{UInt8}, cursor::Int, s::String)::Int
+@inline function _write_str!(buf::Vector{UInt8}, cursor::Int, s::AbstractString)::Int
     n = sizeof(s)
+    n == 0 && return cursor
     GC.@preserve s unsafe_copyto!(pointer(buf, cursor), pointer(s), n)
     return cursor + n
 end
 
-@inline function _write_str!(buf::Vector{UInt8}, cursor::Int, s::SubString{String})::Int
-    n = sizeof(s)
-    GC.@preserve s unsafe_copyto!(pointer(buf, cursor), pointer(s), n)
+@inline function _write_body!(buf::Vector{UInt8}, cursor::Int, body::AbstractString)::Int
+    n = sizeof(body)
+    n == 0 && return cursor
+    GC.@preserve body unsafe_copyto!(pointer(buf, cursor), pointer(body), n)
+    return cursor + n
+end
+
+@inline function _write_body!(buf::Vector{UInt8}, cursor::Int, body::AbstractVector{UInt8})::Int
+    n = length(body)
+    n == 0 && return cursor
+    GC.@preserve body unsafe_copyto!(pointer(buf, cursor), pointer(body), n)
     return cursor + n
 end
 
 @inline _write_lit!(buf::Vector{UInt8}, cursor::Int, s::String) = _write_str!(buf, cursor, s)
+
+"""Zero-allocation case-insensitive ASCII comparison."""
+@inline function hdr_key_eq_ci(a, b::String)::Bool
+    ncodeunits(a) != ncodeunits(b) && return false
+    for i in 1:ncodeunits(b)
+        ca = @inbounds codeunit(a, i)
+        cb = @inbounds codeunit(b, i)
+        ca_lower = (UInt8('A') <= ca <= UInt8('Z')) ? (ca | 0x20) : ca
+        cb_lower = (UInt8('A') <= cb <= UInt8('Z')) ? (cb | 0x20) : cb
+        ca_lower != cb_lower && return false
+    end
+    return true
+end
 
 @inline function _write_int!(buf::Vector{UInt8}, cursor::Int, val::Int)::Int
     val == 0 && (@inbounds buf[cursor] = UInt8('0'); return cursor + 1)

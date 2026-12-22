@@ -22,6 +22,32 @@ function _request_contract_tests()
         @test query(request) == "model=small"
     end
 
+    @testset "target splitting" begin
+        for (target, p, q) in (("/x", "/x", ""), ("/x?", "/x", ""), ("/x?a=1", "/x", "a=1"),
+                               ("/x?y=/z", "/x", "y=/z"))
+            req = Ciro.Request("GET", target)
+            @test req.target == target
+            @test req.path == p
+            @test req.query == q
+        end
+    end
+
+    @testset "absolute-form targets" begin
+        for (target, p, q) in (("http://example.com/a/b?x=1", "/a/b", "x=1"),
+                               ("https://example.com", "/", ""),
+                               ("http://example.com?q=1", "/", "q=1"),
+                               ("HTTP://Example.COM/p", "/p", ""))
+            path, query = Ciro.Interface._split_target(target)
+            @test path == p
+            @test query == q
+        end
+        raw = Vector{UInt8}("GET http://example.com/items/42?x=1 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        req = Ciro.Request(PicoHTTPParser.parse_request(raw))
+        @test req.target == "http://example.com/items/42?x=1"
+        @test req.path == "/items/42"
+        @test req.query == "x=1"
+    end
+
     @testset "copy(ctx) materializes views" begin
         raw = Vector{UInt8}("POST /x?a=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nhi")
         request = Ciro.Request(PicoHTTPParser.parse_request(raw))

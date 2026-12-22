@@ -12,11 +12,11 @@ The page has an executor switch, so you can point every button at either server.
 
 ```bash
 cd /path/to/Ciro.jl
-(cd lib && make)                       # once, for the io_uring backend
+(cd lib && make)                       # once, for the io_uring backend (Linux)
 
 julia --project=. --threads=8 examples/playground/server.jl
 # optional positional args: server.jl [port] [backend]
-# non-Linux:  julia --project=. examples/playground/server.jl 8080 sockets
+# non-Linux:  julia --project=. examples/playground/server.jl 8080 auto  (auto → sockets)
 ```
 
 Open <http://localhost:8080>. Stop with **Ctrl-C** (graceful drain).
@@ -26,7 +26,7 @@ Open <http://localhost:8080>. Stop with **Ctrl-C** (graceful drain).
 | Variable | Default | Meaning |
 |---|---|---|
 | `CIRO_PORT` | `8080` | Async server port (sync = port + 1) |
-| `CIRO_BACKEND` | `uring` | `uring` (Linux) or `sockets` |
+| `CIRO_BACKEND` | `auto` | `auto` (uring on Linux + lib, else sockets), `uring`, `sockets` |
 | `CIRO_WORKERS` | `nthreads()` | Event-loop workers (async server is capped at `nthreads-1`) |
 | `CIRO_TOKEN_MS` | `40` | Delay between streamed tokens |
 | `CIRO_THINK_MS` | `400` | Simulated inference time |

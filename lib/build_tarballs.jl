@@ -1,6 +1,7 @@
-# Build script for BinaryBuilder.jl
-# Run with: julia build_tarballs.jl --deploy=local
-# See: https://docs.binarybuilder.org
+# Local BinaryBuilder recipe for testing the native io_uring library:
+#   julia --project=/path/to/bb-env lib/build_tarballs.jl x86_64-linux-gnu --deploy=local --verbose
+# The canonical recipe for General registration lives in Yggdrasil (C/Ciro/build_tarballs.jl)
+# and pins a GitSource commit instead of this local DirectorySource.
 
 using BinaryBuilder
 
@@ -8,23 +9,31 @@ name = "Ciro"
 version = v"0.1.0"
 
 sources = [
-    DirectorySource("./lib"),
+    DirectorySource(@__DIR__; target="lib"),
 ]
 
 script = raw"""
-cd ${WORKSPACE}/srcdir
-make install prefix=${prefix} DLEXT=${dlext} CC=${CC}
+cd ${WORKSPACE}/srcdir/lib
+make clean
+make install prefix=${prefix} DLEXT=${dlext} CC=${CC} \
+    URING_CFLAGS="-I${includedir}" URING_LIBS="-L${libdir} -luring-ffi"
 """
 
-platforms = supported_platforms(; exclude = p -> !Sys.islinux(p))
+platforms = supported_platforms()
+# io_uring is Linux-only; Windows/macOS use the pure-Julia Sockets backend in Ciro.jl.
+filter!(p -> Sys.islinux(p), platforms)
 
 products = [
     LibraryProduct("libciro", :libciro),
 ]
 
 dependencies = [
-    Dependency("liburing_jll"),
+    # 2.8 is the oldest Liburing_jll release with artifacts for all Linux platforms.
+    Dependency("Liburing_jll"; compat="2.8"),
 ]
 
+# liburing headers require C11 <stdatomic.h>, missing in the default GCC 4.8.5.
+# The local DirectorySource only includes lib/ (no LICENSE); the Yggdrasil
+# recipe uses GitSource of the whole repo so the license audit finds LICENSE.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               julia_compat="1.10")
+               julia_compat="1.10", preferred_gcc_version=v"5", require_license=false)
