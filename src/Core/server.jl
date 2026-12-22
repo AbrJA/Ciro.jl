@@ -121,9 +121,8 @@ function _resolve_backend(backend::Symbol)::Symbol
     if backend === :uring
         Sys.islinux() ||
             error("io_uring backend is Linux-only; use backend=:sockets or backend=:auto")
-        Backend._LIB_AVAILABLE[] ||
-            error("Ciro: native library not found at $(Backend._LIB). " *
-                  "Compile with: cd lib && make (or use backend=:sockets)")
+        Backend.io_uring_available() ||
+            error(Backend.native_library_error() * " (or use backend=:sockets)")
     end
     return backend
 end

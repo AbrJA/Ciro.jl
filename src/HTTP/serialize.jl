@@ -126,8 +126,9 @@ end
     serialize_head!(buf, code, headers, chunked, close) -> Int
 
 Serialize a status line and header section only (no body, no Content-Length),
-adding `Transfer-Encoding: chunked` when `chunked` and `Connection: close` when
-`close` (and not already present). Used to open a streaming response.
+adding `Transfer-Encoding: chunked` when `chunked`. With `close=true` any user
+`Connection` header is replaced by `Connection: close`, matching
+`serialize_response!`. Used to open a streaming response.
 """
 function serialize_head!(buf::Vector{UInt8}, code::Int,
                          headers::Vector{Pair{String,String}},
@@ -139,22 +140,21 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
 
     headers_len = 0
     for (k, v) in headers
+        close && hdr_key_eq_ci(k, "connection") && continue
         forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         headers_len += sizeof(k) + 2 + sizeof(v) + 2
     end
 
     has_date = false
-    has_connection = false
     for (k, _) in headers
         hdr_key_eq_ci(k, "date") && (has_date = true)
-        hdr_key_eq_ci(k, "connection") && (has_connection = true)
     end
     date_str = has_date ? "" : _http_date()
 
     if chunked
         headers_len += sizeof("Transfer-Encoding: chunked\r\n")
     end
-    if close && !has_connection
+    if close
         headers_len += sizeof("Connection: close\r\n")
     end
     if !has_date
@@ -169,6 +169,7 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
     cursor = _write_str!(buf, cursor, sl)
 
     for (k, v) in headers
+        close && hdr_key_eq_ci(k, "connection") && continue
         forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         cursor = _write_str!(buf, cursor, k)
         cursor = _write_lit!(buf, cursor, ": ")
@@ -179,7 +180,7 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
     if chunked
         cursor = _write_lit!(buf, cursor, "Transfer-Encoding: chunked\r\n")
     end
-    if close && !has_connection
+    if close
         cursor = _write_lit!(buf, cursor, "Connection: close\r\n")
     end
     if !has_date
@@ -234,41 +235,46 @@ end
 
 # Zero-copy write helpers
 
-@inline function _write_str!(buf::Vector{UInt8}, cursor::Int, s::AbstractString)::Int
-    n = sizeof(s)
+@inline function _write_str!(buf::Vector{UInt8}, cursor::Int,
+                             s::Union{String,SubString{String}})::Int
+    n = ncodeunits(s)
     n == 0 && return cursor
     GC.@preserve s unsafe_copyto!(pointer(buf, cursor), pointer(s), n)
     return cursor + n
 end
 
-@inline function _write_body!(buf::Vector{UInt8}, cursor::Int, body::AbstractString)::Int
-    n = sizeof(body)
+@inline function _write_str!(buf::Vector{UInt8}, cursor::Int, s::AbstractString)::Int
+    n = ncodeunits(s)
     n == 0 && return cursor
-    GC.@preserve body unsafe_copyto!(pointer(buf, cursor), pointer(body), n)
+    @inbounds for i in 1:n
+        buf[cursor + i - 1] = codeunit(s, i)
+    end
     return cursor + n
 end
 
-@inline function _write_body!(buf::Vector{UInt8}, cursor::Int, body::AbstractVector{UInt8})::Int
+@inline _write_body!(buf::Vector{UInt8}, cursor::Int, body::AbstractString)::Int =
+    _write_str!(buf, cursor, body)
+
+@inline function _write_body!(buf::Vector{UInt8}, cursor::Int, body::Vector{UInt8})::Int
     n = length(body)
     n == 0 && return cursor
     GC.@preserve body unsafe_copyto!(pointer(buf, cursor), pointer(body), n)
     return cursor + n
 end
 
-@inline _write_lit!(buf::Vector{UInt8}, cursor::Int, s::String) = _write_str!(buf, cursor, s)
-
-"""Zero-allocation case-insensitive ASCII comparison."""
-@inline function hdr_key_eq_ci(a, b::String)::Bool
-    ncodeunits(a) != ncodeunits(b) && return false
-    for i in 1:ncodeunits(b)
-        ca = @inbounds codeunit(a, i)
-        cb = @inbounds codeunit(b, i)
-        ca_lower = (UInt8('A') <= ca <= UInt8('Z')) ? (ca | 0x20) : ca
-        cb_lower = (UInt8('A') <= cb <= UInt8('Z')) ? (cb | 0x20) : cb
-        ca_lower != cb_lower && return false
+@inline function _write_body!(buf::Vector{UInt8}, cursor::Int,
+                              body::AbstractVector{UInt8})::Int
+    n = length(body)
+    n == 0 && return cursor
+    pos = cursor
+    @inbounds for b in body
+        buf[pos] = b
+        pos += 1
     end
-    return true
+    return cursor + n
 end
+
+@inline _write_lit!(buf::Vector{UInt8}, cursor::Int, s::String) = _write_str!(buf, cursor, s)
 
 @inline function _write_int!(buf::Vector{UInt8}, cursor::Int, val::Int)::Int
     val == 0 && (@inbounds buf[cursor] = UInt8('0'); return cursor + 1)

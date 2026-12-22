@@ -87,16 +87,32 @@ PendingWrites(; max_fd::Int=65536) =
                   zeros(Int, max_fd),
                   falses(max_fd))
 
+@inline function _pw_index(fd::Integer)::Int
+    fd < 0 && throw(ArgumentError("file descriptor must be non-negative, got $fd"))
+    return Int(fd) + 1
+end
+
+@inline function _ensure_capacity!(pw::PendingWrites, idx::Int)
+    old_len = length(pw.buffers)
+    idx <= old_len && return nothing
+    new_len = max(idx, old_len * 2)
+    resize!(pw.buffers, new_len)
+    resize!(pw.lengths, new_len)
+    resize!(pw.sent, new_len)
+    resize!(pw.close_after, new_len)
+    @inbounds for i in (old_len + 1):new_len
+        pw.buffers[i] = nothing
+        pw.lengths[i] = 0
+        pw.sent[i] = 0
+        pw.close_after[i] = false
+    end
+    return nothing
+end
+
 """Store a buffer for an in-flight write on `fd`."""
 @inline function set_pending!(pw::PendingWrites, fd::Integer, buf::Vector{UInt8}, len::Integer)
-    idx = Int(fd) + 1
-    if idx > length(pw.buffers)
-        new_len = max(idx, length(pw.buffers) * 2)
-        resize!(pw.buffers, new_len)
-        resize!(pw.lengths, new_len)
-        resize!(pw.sent, new_len)
-        resize!(pw.close_after, new_len)
-    end
+    idx = _pw_index(fd)
+    _ensure_capacity!(pw, idx)
     @inbounds pw.buffers[idx] = buf
     @inbounds pw.lengths[idx] = Int(len)
     @inbounds pw.sent[idx] = 0
@@ -109,7 +125,7 @@ end
 
 """Retrieve and clear the pending buffer for `fd`."""
 @inline function pop_pending!(pw::PendingWrites, fd::Integer)::Union{Nothing, Vector{UInt8}}
-    idx = Int(fd) + 1
+    idx = _pw_index(fd)
     idx > length(pw.buffers) && return nothing
     @inbounds buf = pw.buffers[idx]
     @inbounds pw.buffers[idx] = nothing
@@ -120,7 +136,7 @@ end
 
 """Advance pending write progress and return (total_len, sent, done)."""
 @inline function advance_pending!(pw::PendingWrites, fd::Integer, bytes_written::Integer)
-    idx = Int(fd) + 1
+    idx = _pw_index(fd)
     idx > length(pw.buffers) && return (0, 0, true)
     @inbounds total = pw.lengths[idx]
     @inbounds sent = pw.sent[idx] + Int(bytes_written)
@@ -129,9 +145,18 @@ end
     return (total, sent, done)
 end
 
-"""Get pointer+length for remaining pending bytes, or (C_NULL, 0)."""
+"""
+    pending_slice(pw, fd) -> (Ptr{UInt8}, Int)
+
+Get pointer+length for remaining pending bytes, or `(C_NULL, 0)`.
+
+The returned pointer aliases the buffer stored in `pw.buffers[idx]`; it is
+valid only while that buffer remains pending. Do not call [`pop_pending!`](@ref)
+until io_uring reports completion (including across short-write retries), or
+the buffer may be recycled/freed while the kernel still writes from it.
+"""
 @inline function pending_slice(pw::PendingWrites, fd::Integer)::Tuple{Ptr{UInt8}, Int}
-    idx = Int(fd) + 1
+    idx = _pw_index(fd)
     idx > length(pw.buffers) && return (C_NULL, 0)
     @inbounds buf = pw.buffers[idx]
     buf === nothing && return (C_NULL, 0)
@@ -144,18 +169,15 @@ end
 
 """Mark that a connection should be closed after its pending write completes."""
 @inline function mark_close!(pw::PendingWrites, fd::Integer)
-    idx = Int(fd) + 1
-    if idx > length(pw.close_after)
-        new_len = max(idx, length(pw.close_after) * 2)
-        resize!(pw.close_after, new_len)
-    end
+    idx = _pw_index(fd)
+    _ensure_capacity!(pw, idx)
     @inbounds pw.close_after[idx] = true
     nothing
 end
 
 """Check and clear the close-after flag for `fd`."""
 @inline function should_close!(pw::PendingWrites, fd::Integer)::Bool
-    idx = Int(fd) + 1
+    idx = _pw_index(fd)
     idx > length(pw.close_after) && return false
     @inbounds val = pw.close_after[idx]
     @inbounds pw.close_after[idx] = false

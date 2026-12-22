@@ -185,6 +185,8 @@ const _status = Ciro.Interface.status
         @test Methods.bitmask(Methods.PUT) == 0x04
         @test Methods.bitmask(Methods.DELETE) == 0x08
         @test Methods.bitmask(Methods.UNKNOWN) == 0x00
+        @test Methods.bitmask(UInt8(8)) == 0x00
+        @test Methods.bitmask(UInt8(255)) == 0x00
 
         mask = Methods.bitmask(Methods.GET) | Methods.bitmask(Methods.POST)
         hdr = Methods.allow_header(mask)

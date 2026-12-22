@@ -91,7 +91,7 @@ using Ciro.Runtime: Application, dispatch
             write(w, "b")
             close(w)
         end
-        task = Threads.@spawn Ciro.Core._run_stream(outbound, st, st.gen, strm)
+        task = Threads.@spawn Ciro.Core._run_stream(outbound, st, st.gen, strm, false)
 
         msg = take!(outbound)
         @test msg isa Ciro.Core._StreamBegin
@@ -119,7 +119,7 @@ using Ciro.Runtime: Application, dispatch
                 write(w, "x")
             end
         end
-        task = Threads.@spawn Ciro.Core._run_stream(outbound, st, st.gen, strm)
+        task = Threads.@spawn Ciro.Core._run_stream(outbound, st, st.gen, strm, false)
 
         msg = take!(outbound)   # stream head
         put!(msg.ack, true)
@@ -128,6 +128,35 @@ using Ciro.Runtime: Application, dispatch
         close(msg.ack)          # peer went away: next flush fails
 
         @test timedwait(() -> istaskdone(task), 5.0) == :ok
+    end
+
+    @testset "worker/loop stream HEAD flag" begin
+        st = Ciro.HTTP.HTTPConn(nothing)
+        st.stream_head = false
+        outbound = Channel{Ciro.Core._Outbound}(Inf)
+        ran = Ref(false)
+        strm = stream() do w
+            ran[] = true
+            write(w, "x")
+        end
+        task = Threads.@spawn Ciro.Core._run_stream(outbound, st, st.gen, strm, true)
+        msg = take!(outbound)
+        @test msg isa Ciro.Core._StreamBegin
+        put!(msg.ack, true)
+        msg2 = take!(outbound)
+        @test msg2 isa Ciro.Core._StreamEnd
+        @test timedwait(() -> istaskdone(task), 5.0) == :ok
+        @test !ran[]
+    end
+
+    @testset "worker/loop stream closed outbound" begin
+        st = Ciro.HTTP.HTTPConn(nothing)
+        outbound = Channel{Ciro.Core._Outbound}(1)
+        close(outbound)
+        strm = stream() do w
+            write(w, "x")
+        end
+        @test Ciro.Core._run_stream(outbound, st, st.gen, strm, false) === nothing
     end
 
     @testset "chunk framing helpers" begin
@@ -143,5 +172,13 @@ using Ciro.Runtime: Application, dispatch
         @test startswith(head, "HTTP/1.1 200 OK\r\n")
         @test occursin("Transfer-Encoding: chunked", head)
         @test endswith(head, "\r\n\r\n")
+
+        # close=true replaces a user Connection header, matching serialize_response!.
+        headers = ["Connection" => "keep-alive", "X-Test" => "1"]
+        n = Ciro.HTTP.serialize_head!(buf, 200, headers, true, true)
+        head = String(buf[1:n])
+        @test count("Connection: close", head) == 1
+        @test !occursin("keep-alive", head)
+        @test occursin("X-Test: 1", head)
     end
 end

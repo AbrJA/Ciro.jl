@@ -230,6 +230,13 @@ using PicoHTTPParser
                              Request("GET", "/x"), r -> put!(replies, r)) === false
         @test isready(replies)
         @test take!(replies).status == 200
+
+        @test dispatch_async(router, SyncExecutor(), DefaultCatcher(),
+                             Request("GET", "/missing"), r -> put!(replies, r)) === false
+        @test take!(replies).status == 404
+        @test dispatch_async(router, SyncExecutor(), DefaultCatcher(),
+                             Request("PUT", "/x"), r -> put!(replies, r)) === false
+        @test take!(replies).status == 405
     end
 
     @testset "AsyncExecutor" begin
@@ -257,12 +264,12 @@ using PicoHTTPParser
             @test resp.status == 200 && String(resp.body) == "slow"
             @test timedwait(() -> Ciro.Runtime.pending_count(ex) == 0, 5.0) == :ok
 
-            # Routing fallbacks also arrive through the callback.
-            dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/missing"),
-                           r -> put!(replies, r))
+            # Routing fallbacks also arrive through the callback, synchronously.
+            @test dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/missing"),
+                                 r -> put!(replies, r)) === false
             @test take!(replies).status == 404
-            dispatch_async(router, ex, DefaultCatcher(), Request("PUT", "/slow"),
-                           r -> put!(replies, r))
+            @test dispatch_async(router, ex, DefaultCatcher(), Request("PUT", "/slow"),
+                                 r -> put!(replies, r)) === false
             resp = take!(replies)
             @test resp.status == 405
             @test contains(header(resp, "Allow"), "GET")
@@ -315,12 +322,12 @@ using PicoHTTPParser
         start_executor!(ex)
         try
             replies = Channel{Any}(4)
-            dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/hold"),
-                           r -> put!(replies, r))
+            @test dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/hold"),
+                                 r -> put!(replies, r)) === true
             @test Ciro.Runtime.pending_count(ex) == 1
 
-            dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/hold"),
-                           r -> put!(replies, r))
+            @test dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/hold"),
+                                 r -> put!(replies, r)) === false
             @test timedwait(() -> isready(replies), 5.0) == :ok
             shed = take!(replies)
             @test shed.status == 503
@@ -353,6 +360,33 @@ using PicoHTTPParser
         @test timedwait(() -> isready(replies), 5.0) == :ok
         @test take!(replies).status == 200
         stop_executor!(ex)
+    end
+
+    @testset "AsyncExecutor submit race and stop drain" begin
+        ex = AsyncExecutor(worker_threads=1, max_pending=4)
+        ex.running[] = true
+        close(ex.jobs)
+        replies = Channel{Any}(1)
+        ok = Ciro.Runtime._submit_async!(ex, DefaultCatcher(), ctx -> text("x"),
+                                         RequestContext(Request("GET", "/")),
+                                         r -> put!(replies, r))
+        @test ok === false
+        @test take!(replies).status == 503
+        @test Ciro.Runtime.pending_count(ex) == 0
+        @test Ciro.Runtime.shed_count(ex) == 1
+        ex.running[] = false
+
+        ex2 = AsyncExecutor(worker_threads=1, max_pending=4)
+        ex2.running[] = true
+        replies2 = Channel{Any}(1)
+        @test Ciro.Runtime._submit_async!(ex2, DefaultCatcher(), ctx -> text("x"),
+                                          RequestContext(Request("GET", "/")),
+                                          r -> put!(replies2, r)) === true
+        @test Ciro.Runtime.pending_count(ex2) == 1
+        stop_executor!(ex2)
+        @test take!(replies2).status == 503
+        @test Ciro.Runtime.pending_count(ex2) == 0
+        @test Ciro.Runtime.shed_count(ex2) == 1
     end
 
     @testset "AsyncExecutor requires the callback path" begin

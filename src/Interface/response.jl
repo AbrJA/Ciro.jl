@@ -80,7 +80,7 @@ function _validate_headers(headers)
 end
 
 "Byte length of a response body (`AbstractString` or byte vector)."
-@inline _body_length(body::AbstractString)::Int = sizeof(body)
+@inline _body_length(body::AbstractString)::Int = ncodeunits(body)
 @inline _body_length(body::AbstractVector{UInt8})::Int = length(body)
 
 # Response Builders

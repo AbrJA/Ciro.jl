@@ -77,16 +77,22 @@ end
 end
 
 """
-    _run_stream(outbound, st, gen, stream)
+    _run_stream(outbound, st, gen, stream, is_head)
 
 Run a stream body on this worker thread, marshalling the head and every chunk
 to the event loop and blocking for each flush (backpressure). Returns when the
 body ends or the connection is gone; the event loop fails the handshake by
-closing `ack`.
+closing `ack`. `is_head` is captured on the event-loop thread so the worker
+never reads connection state cross-thread.
 """
-function _run_stream(outbound::Channel, st::HTTPConn, gen::UInt64, stream::Stream)
+function _run_stream(outbound::Channel, st::HTTPConn, gen::UInt64, stream::Stream,
+                     is_head::Bool)
     ack = Channel{Bool}(1)
-    put!(outbound, _StreamBegin(st, gen, stream, ack))
+    try
+        put!(outbound, _StreamBegin(st, gen, stream, ack))
+    catch
+        return
+    end
     started = try
         take!(ack)
     catch
@@ -94,7 +100,7 @@ function _run_stream(outbound::Channel, st::HTTPConn, gen::UInt64, stream::Strea
     end
     started || return
 
-    if st.stream_head
+    if is_head
         # HEAD: the head was sent without body framing; never run the body
         # (an SSE body would otherwise run forever discarding chunks).
         try
@@ -274,11 +280,15 @@ are posted to `io.replies` and delivered from `_worker_tick!`
 function io_dispatch_async(io::UringIO, st::HTTPConn, req::Request)::Bool
     if isasync(io.server.executor)
         gen = st.gen
+        is_head = st.stream_head
         reply = payload -> begin
             if payload isa Stream
-                _run_stream(io.replies, st, gen, payload)
+                _run_stream(io.replies, st, gen, payload, is_head)
             else
-                put!(io.replies, _Reply(st, gen, payload))
+                try
+                    put!(io.replies, _Reply(st, gen, payload))
+                catch
+                end
             end
         end
         dispatch_async(io.server.router, io.server.executor, _catcher(io),

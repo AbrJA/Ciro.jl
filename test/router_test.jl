@@ -458,6 +458,68 @@ using PicoHTTPParser
         @test matched(route(r, Methods.OPTIONS, "/g/x"))
     end
 
+    @testset "UTF-8 paths and parameters" begin
+        for frozen in (false, true)
+            r = Trie()
+            get!(r, "/café", ctx -> text("cafe"))
+            get!(r, "/日本/x", ctx -> text("jp"))
+            get!(r, "/users/:name", ctx -> text(param(ctx, :name)))
+            frozen && freeze!(r)
+
+            @test String(route(r, Methods.GET, "/café").handler(RequestContext(Request("GET", "/café"))).body) == "cafe"
+            @test String(route(r, Methods.GET, "/日本/x").handler(RequestContext(Request("GET", "/日本/x"))).body) == "jp"
+
+            result = route(r, Methods.GET, "/users/é")
+            @test matched(result)
+            ctx = RequestContext(Request("GET", "/users/é"), result.params)
+            @test param(ctx, :name) == "é"
+            @test copy(ctx).params == [:name => "é"]
+
+            owned = route(r, Methods.GET, "/users/日本")
+            @test owned.params == [:name => "日本"]
+
+            captures = Pair{Symbol,UnitRange{Int}}[]
+            res = route!(r, Methods.GET, "/users/é", captures)
+            @test matched(res)
+            ctx2 = RequestContext(Request("GET", "/users/é"), res.params)
+            @test param(ctx2, :name) == "é"
+        end
+    end
+
+    @testset "Invalid method handling" begin
+        r = Trie()
+        get!(r, "/x", ctx -> text("x"))
+        @test_throws ArgumentError register!(r, UInt8(8), "/x", ctx -> text("bad"))
+        @test_throws ArgumentError register!(r, Methods.UNKNOWN, "/x", ctx -> text("bad"))
+        freeze!(r)
+        res = route!(r, UInt8(8), "/x", Pair{Symbol,UnitRange{Int}}[])
+        @test !matched(res)
+        @test method_not_allowed(res)
+        res2 = route!(r, UInt8(255), "/missing", Pair{Symbol,UnitRange{Int}}[])
+        @test not_found(res2)
+    end
+
+    @testset "Group proxy chaining returns proxy" begin
+        r = Trie()
+        returned = group!(r, "/api") do g
+            @test get!(g, "/a", ctx -> text("a")) === g
+            post!(get!(g, "/a", ctx -> text("a2")), "/b", ctx -> text("b"))
+        end
+        @test returned === r
+        @test matched(route(r, Methods.GET, "/api/a"))
+        @test matched(route(r, Methods.POST, "/api/b"))
+        @test not_found(route(r, Methods.POST, "/b"))
+    end
+
+    @testset "Conflicting parameter specs" begin
+        r = Trie()
+        get!(r, "/users/:id::Int", ctx -> text("int"))
+        @test_throws ArgumentError post!(r, "/users/:user_id::String", ctx -> text("str"))
+        post!(r, "/users/:id::Int", ctx -> text("int-post"))
+        @test matched(route(r, Methods.GET, "/users/42"))
+        @test matched(route(r, Methods.POST, "/users/42"))
+    end
+
     @testset "routing allocation budget and inference" begin
         r = Trie()
         get!(r, "/fixed", _ -> text("ok"))

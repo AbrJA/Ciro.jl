@@ -297,6 +297,9 @@ function http_stream_end(io::AbstractIO, st::HTTPConn)
             return
         end
         st.t_bytes += n
+        # Report when the terminating chunk is queued (includes framing bytes);
+        # this intentionally excludes kernel ACK latency and prevents duplicate
+        # reports if http_finalize runs afterwards.
         _telemetry_report(io, st, st.t_status, st.t_bytes)
         st.t_streaming = false
         return
@@ -700,10 +703,8 @@ function _complete_request(io::AbstractIO, st::HTTPConn)
     st.stream_final = false
     st.stream_ack = nothing
 
-    # An async executor retains the request past this call, and the views die
-    # at the next buffer advance: hand it an owned copy (copy-on-escape).
-    io_isasync(io) && (req = copy(req))
-
+    # An async executor retains the request past this call; dispatch_async
+    # copies it before returning. Sync dispatch runs while views are valid.
     # Dispatch while the request views are still valid; a synchronous backend
     # serializes the response here, an asynchronous one only queues the job.
     st.phase = :writing
@@ -735,6 +736,7 @@ function _complete_request(io::AbstractIO, st::HTTPConn)
     st.header_len = 0
     st.body_need = 0
     st.chunked = false
+    st.bodylen = 0
 
     if deferred
         # Deferred: no read is armed and the phase deadline is disabled until
@@ -842,6 +844,3 @@ end
     end
     return false
 end
-
-# Source-level aliases while Core/tests migrate to the unprefixed names.
-const _wants_close = wants_close

@@ -2,12 +2,12 @@
 
 # Header Utilities
 
-"""Zero-allocation case-insensitive header key comparison."""
-@inline function _hdr_key_eq(a, key::String)::Bool
-    ncodeunits(a) != ncodeunits(key) && return false
-    for i in 1:ncodeunits(key)
+"""Zero-allocation case-insensitive ASCII header key comparison."""
+@inline function hdr_key_eq_ci(a, b::String)::Bool
+    ncodeunits(a) != ncodeunits(b) && return false
+    for i in 1:ncodeunits(b)
         ca = @inbounds codeunit(a, i)
-        cb = @inbounds codeunit(key, i)
+        cb = @inbounds codeunit(b, i)
         # ASCII lowercase: set bit 5 for alpha chars
         ca_lower = (UInt8('A') <= ca <= UInt8('Z')) ? (ca | 0x20) : ca
         cb_lower = (UInt8('A') <= cb <= UInt8('Z')) ? (cb | 0x20) : cb
@@ -15,6 +15,8 @@
     end
     return true
 end
+
+const _hdr_key_eq = hdr_key_eq_ci
 
 @inline function header(resp::Response, key::String, default::String="")::String
     for (k, v) in resp.headers
@@ -121,9 +123,13 @@ export path, query, query_params
 
 # Trie captures are byte ranges into `ctx.request.path`; custom routers and
 # manual contexts may supply strings or views directly.
+@inline function _span_view(s::AbstractString, range::UnitRange{Int})
+    return SubString(s, first(range), prevind(s, last(range) + 1))
+end
+
 @inline _capture(::RequestContext, value) = value
 @inline _capture(ctx::RequestContext, range::UnitRange{Int}) =
-    SubString(path(ctx.request), first(range), last(range))
+    _span_view(path(ctx.request), range)
 
 """Get a route parameter by name as `String`. Returns `default` if not present."""
 @inline function param(ctx::RequestContext, name::Symbol, default::String="")::String

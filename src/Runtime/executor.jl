@@ -53,11 +53,26 @@ function start_executor!(ex::AsyncExecutor)
 end
 
 """Stop accepting jobs and close the queue. Running handlers are not awaited;
-hung handlers must not be able to wedge server shutdown."""
+hung handlers must not be able to wedge server shutdown. Jobs still queued at
+stop time are shed with 503 so their callers are not left waiting."""
 function stop_executor!(ex::AsyncExecutor)
     ex.running[] || return ex
     ex.running[] = false
     isopen(ex.jobs) && close(ex.jobs)
+    while isready(ex.jobs)
+        job = try
+            take!(ex.jobs)
+        catch
+            break
+        end
+        _, _, _, reply = job
+        Threads.atomic_sub!(ex.pending, 1)
+        Threads.atomic_add!(ex.shed, 1)
+        try
+            Base.invokelatest(reply, _shed_response())
+        catch
+        end
+    end
     empty!(ex.workers)
     return ex
 end
@@ -107,7 +122,15 @@ function _submit_async!(ex::AsyncExecutor, catcher, handler, ctx::RequestContext
         reply(_shed_response())
         return false
     end
-    put!(ex.jobs, (handler, ctx, catcher, reply))
+    try
+        put!(ex.jobs, (handler, ctx, catcher, reply))
+    catch err
+        err isa InvalidStateException || rethrow()
+        Threads.atomic_sub!(ex.pending, 1)
+        Threads.atomic_add!(ex.shed, 1)
+        reply(_shed_response())
+        return false
+    end
     return true
 end
 

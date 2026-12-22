@@ -45,14 +45,13 @@ function close! end
     TransportToken
 
 Identifies an in-flight exchange. `owner` prevents mixing tokens across
-transports; `generation` prevents confusion when connections are reused.
+transports; `stream` identifies the connection/stream slot and prevents
+confusion when connections are reused.
 """
 struct TransportToken
     owner::UInt64
     stream::UInt64
 end
-
-export AbstractTransport, TransportToken
 
 # Application
 
@@ -173,12 +172,14 @@ handle(app::Application, request) = dispatch(app, request)
 """
     dispatch_async(router, executor, catcher, request, reply) -> Bool
 
-Callback pipeline used by I/O backends. When `executor` is synchronous this is
-[`dispatch`](@ref) followed by `reply(response)`, and returns `false`. When the
-executor is asynchronous the request is copied (its views must not escape the
-event-loop thread), submitted to the executor, and `true` is returned; `reply`
-is then invoked later, possibly from another thread. `reply` is called exactly
-once either way.
+Callback pipeline used by I/O backends. `reply` is called exactly once either
+way. Returns `true` when the request was submitted to an asynchronous executor
+and `reply` will be invoked later, possibly from another thread. Returns
+`false` when `reply` was already invoked synchronously before this function
+returned: synchronous executors, early 501/OPTIONS*/404/405 responses, or
+overload/stopped-executor shedding. The request's views must remain valid for
+the duration of this call; the asynchronous path copies the request before
+returning.
 """
 function dispatch_async(router::AbstractRouter, executor::AbstractExecutor,
                         catcher::AbstractCatcher, request::Request, reply)::Bool
@@ -220,21 +221,20 @@ function dispatch_async(router::AbstractRouter, executor::AbstractExecutor,
 
     if not_found(result)
         reply(fail(404, "Not Found"))
-        return true
+        return false
     end
 
     if method_not_allowed(result)
         allow_str = Methods.allow_header(result.allowed)
         reply(Response(405, ("Allow" => allow_str, "Content-Type" => "text/plain"),
                        "Method Not Allowed"))
-        return true
+        return false
     end
 
     # Copy-on-escape: the request's views die when the connection buffer is
     # advanced, which the caller does right after this function returns.
     ctx = copy(RequestContext(request, result.params))
-    _submit_async!(executor, catcher, result.handler, ctx, reply)
-    return true
+    return _submit_async!(executor, catcher, result.handler, ctx, reply)
 end
 
 dispatch_async(router::AbstractRouter, executor::AbstractExecutor,

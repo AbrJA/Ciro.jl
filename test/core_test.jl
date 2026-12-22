@@ -3,6 +3,12 @@ using Ciro
 using PicoHTTPParser
 using Sockets
 
+struct CustomString <: AbstractString
+    data::String
+end
+Base.ncodeunits(s::CustomString) = ncodeunits(s.data)
+Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
+
 @testset "Core" begin
 
     @testset "Response serialization" begin
@@ -65,6 +71,20 @@ using Sockets
         n = Ciro.Core.serialize_response!(buf, resp)
         output = String(copy(buf[1:n]))
         @test endswith(output, "\r\n\r\nbody")
+
+        # Non-contiguous views and generic AbstractString bodies use safe fallbacks.
+        bytes = Vector{UInt8}(codeunits("abcdef"))
+        resp = Response(200, Pair{String,String}[], view(bytes, 1:2:6))
+        n = Ciro.Core.serialize_response!(buf, resp)
+        output = String(copy(buf[1:n]))
+        @test contains(output, "Content-Length: 3\r\n")
+        @test endswith(output, "\r\n\r\nace")
+
+        resp = Response(200, Pair{String,String}[], CustomString("héllo"))
+        n = Ciro.Core.serialize_response!(buf, resp)
+        output = String(copy(buf[1:n]))
+        @test contains(output, "Content-Length: 6\r\n")
+        @test endswith(output, "\r\n\r\nhéllo")
 
         # close=true emits one Connection: close, replacing a user Connection header.
         resp = Response(200, ("Connection" => "keep-alive", "X" => "1"), "ok")
@@ -171,30 +191,30 @@ using Sockets
         # Connection: close header should trigger close
         raw_close = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         req_close = PicoHTTPParser.parse_request(raw_close)
-        @test Ciro.Core._wants_close(req_close) == true
+        @test Ciro.HTTP.wants_close(req_close) == true
 
         # No Connection header → keep alive
         raw_keep = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         req_keep = PicoHTTPParser.parse_request(raw_keep)
-        @test Ciro.Core._wants_close(req_keep) == false
+        @test Ciro.HTTP.wants_close(req_keep) == false
 
         # HTTP/1.0 defaults to close
         raw_10 = Vector{UInt8}("GET / HTTP/1.0\r\nHost: x\r\n\r\n")
         req_10 = PicoHTTPParser.parse_request(raw_10)
-        @test Ciro.Core._wants_close(req_10) == true
+        @test Ciro.HTTP.wants_close(req_10) == true
 
         # HTTP/1.0 with keep-alive token stays open
         raw_10_keep = Vector{UInt8}("GET / HTTP/1.0\r\nHost: x\r\nConnection: Keep-Alive\r\n\r\n")
         req_10_keep = PicoHTTPParser.parse_request(raw_10_keep)
-        @test Ciro.Core._wants_close(req_10_keep) == false
+        @test Ciro.HTTP.wants_close(req_10_keep) == false
 
         # Comma-separated tokens are parsed correctly
         raw_tokens = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade, close\r\n\r\n")
         req_tokens = PicoHTTPParser.parse_request(raw_tokens)
-        @test Ciro.Core._wants_close(req_tokens) == true
+        @test Ciro.HTTP.wants_close(req_tokens) == true
 
         # nothing request → close
-        @test Ciro.Core._wants_close(nothing) == true
+        @test Ciro.HTTP.wants_close(nothing) == true
     end
 
     @testset "Serialization - large response" begin
@@ -385,18 +405,18 @@ using Sockets
         @test String(resp_413.body) == "Content Too Large"
     end
 
-    @testset "_wants_close - case insensitive" begin
+    @testset "wants_close - case insensitive" begin
         raw = Vector{UInt8}("GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
-        @test Ciro.Core._wants_close(req) == true
+        @test Ciro.HTTP.wants_close(req) == true
 
         raw2 = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\n")
         req2 = PicoHTTPParser.parse_request(raw2)
-        @test Ciro.Core._wants_close(req2) == true
+        @test Ciro.HTTP.wants_close(req2) == true
 
         raw3 = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
         req3 = PicoHTTPParser.parse_request(raw3)
-        @test Ciro.Core._wants_close(req3) == false
+        @test Ciro.HTTP.wants_close(req3) == false
     end
 
     @testset "Serialization - json bytes body" begin

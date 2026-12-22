@@ -67,12 +67,13 @@ function _sockets_close(io::SocketsIO, st::HTTPConn)
     entry = get(io.entries, objectid(st.handle), nothing)
     entry === nothing && return
     isopen(entry.sock) && close(entry.sock)
-    # Fail queued stream handshakes so workers blocked on a flush wake up,
-    # then close the channel to wake the connection task itself.
+    # Close the channel first so late workers fail their put! instead of
+    # enqueueing into a channel nobody will drain; then fail any stream acks
+    # already buffered so blocked workers wake up.
+    isopen(entry.reply) && close(entry.reply)
     while isready(entry.reply)
         _close_ack(take!(entry.reply))
     end
-    isopen(entry.reply) && close(entry.reply)
     return
 end
 
@@ -119,11 +120,15 @@ function io_dispatch_async(io::SocketsIO, st::HTTPConn, req::Request)::Bool
     if isasync(io.server.executor)
         entry = io.entries[objectid(st.handle)]
         gen = st.gen
+        is_head = st.stream_head
         reply = payload -> begin
             if payload isa Stream
-                _run_stream(entry.reply, st, gen, payload)
+                _run_stream(entry.reply, st, gen, payload, is_head)
             else
-                put!(entry.reply, _Reply(st, gen, payload))
+                try
+                    put!(entry.reply, _Reply(st, gen, payload))
+                catch
+                end
             end
         end
         dispatch_async(io.server.router, io.server.executor, _catcher(io),
