@@ -44,6 +44,19 @@ const _status = Ciro.Interface.status
         r = json("""{"ok":true}"""; status=201)
         @test r.status == 201
 
+        r = json("raw", value -> """{"encoded":true}""")
+        @test String(r.body) == """{"encoded":true}"""
+        @test any(p -> contains(p.second, "application/json"), r.headers)
+
+        err = try
+            json_body(nothing)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("JSON", err.msg)
+
         r = redirect("/login")
         @test r.status == 302
         @test any(p -> p.first == "Location" && p.second == "/login", r.headers)

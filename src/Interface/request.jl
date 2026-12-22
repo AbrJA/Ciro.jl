@@ -84,7 +84,18 @@ body(ctx::RequestContext)::String         = body(ctx.request)
 raw_body(ctx::RequestContext)::Vector{UInt8} = raw_body(ctx.request)
 content_type(ctx::RequestContext)::String  = content_type(ctx.request)
 
-export body, raw_body, content_type
+"""
+    json_body(ctx::RequestContext)
+    json_body(ctx::RequestContext, ::Type{T})
+
+Parse the request body as JSON. Requires loading JSON.jl (`using JSON`), which
+activates the `CiroJSONExt` extension.
+"""
+function json_body(args...; kwargs...)
+    error("JSON support requires loading JSON.jl: add JSON to your project and run `using JSON`")
+end
+
+export body, raw_body, content_type, json_body
 
 # Path & Query
 

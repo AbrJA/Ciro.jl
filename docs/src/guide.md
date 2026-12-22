@@ -93,6 +93,23 @@ redirect("/login")
 fail(404, "Not Found")
 ```
 
+### JSON
+
+`json(body)` writes an already-serialized JSON `String` or `Vector{UInt8}`.
+Loading JSON.jl activates the optional extension, which adds `json(value)` for
+automatic serialization and `json_body(ctx)` for parsing:
+
+```julia
+using Ciro, JSON
+
+router = Trie()
+get!(router, "/health", ctx -> json((status = "healthy",)))
+post!(router, "/echo", ctx -> json(json_body(ctx)))
+```
+
+Without JSON.jl, use `json("""{"ok":true}""")` directly or pass an encoder:
+`json(value, JSON.json)`.
+
 ### Zero-copy views and retention
 
 Handlers receive views into the connection buffer: `ctx.request.path`,

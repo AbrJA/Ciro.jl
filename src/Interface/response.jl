@@ -92,8 +92,26 @@ const _PLAIN_HEADERS = ("Content-Type" => "text/plain",)
 
 text(body::String; status::Int=200) = _response(status, _TEXT_HEADERS, body)
 html(body::String; status::Int=200) = _response(status, _HTML_HEADERS, body)
-json(body::String; status::Int=200) = _response(status, _JSON_HEADERS, body)
-json(body::Vector{UInt8}; status::Int=200) = _response(status, _JSON_HEADERS, body)
+
+"""
+    json(body::AbstractString; status=200)
+    json(body::AbstractVector{UInt8}; status=200)
+
+Return a JSON response with `Content-Type: application/json; charset=utf-8`.
+`body` must already be serialized JSON. Use `json(value, encoder)` or load
+JSON.jl (`using Ciro, JSON`) to serialize values automatically.
+"""
+json(body::AbstractString; status::Int=200) = _response(status, _JSON_HEADERS, body)
+json(body::AbstractVector{UInt8}; status::Int=200) = _response(status, _JSON_HEADERS, body)
+
+"""
+    json(value, encoder; status=200)
+
+Serialize `value` with `encoder` (for example `JSON.json`) and return a JSON
+response.
+"""
+json(value, encoder; status::Int=200) = json(encoder(value); status=status)
+
 redirect(url::String; status::Int=302) = Response(status, ("Location" => url,), "")
 fail(status::Int, message::String="") = _response(status, _PLAIN_HEADERS, message)
 

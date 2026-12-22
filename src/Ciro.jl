@@ -46,7 +46,7 @@ export text, html, json, redirect, fail, with_header
 export Stream, StreamWriter, StreamClosedError, stream, sse, sse_comment
 
 # Request access
-export header, hasheader, body, raw_body, content_type
+export header, hasheader, body, raw_body, content_type, json_body
 export path, query, query_params, param
 
 # Routing
