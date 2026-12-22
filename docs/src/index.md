@@ -23,21 +23,19 @@ often streamed.
 - **Small dependency footprint**: `PicoHTTPParser`, `StringViews`, and
   `PrecompileTools`, plus the `Dates` and `Sockets` standard libraries.
 
-## Module Structure
+## Quick Start
 
-```
-Ciro.jl
-├── Interface   → Context, Request/Response, Stream, telemetry, abstract traits
-├── Router      → trie routing with typed parameters
-├── Runtime     → single dispatch pipeline + AsyncExecutor
-├── HTTP        → connection state machine, serialization, AbstractIO seam
-├── Backend     → io_uring primitives (UringIO) + SocketsIO adapter
-└── Core        → Server, worker/event loop, connection handling
+```julia
+using Ciro
+
+router = Trie()
+get!(router, "/health", ctx -> json("""{"status":"healthy"}"""))
+post!(router, "/predict", ctx -> json("""{"prediction":0.42}"""))
+
+server = Server(; router, port=8080)
+start!(server)
 ```
 
-## API
-
-```@autodocs
-Modules = [Ciro, Ciro.Interface, Ciro.Router, Ciro.Runtime, Ciro.HTTP, Ciro.Backend, Ciro.Core]
-Private = false
-```
+See the Guide for configuration, routing, streaming, and middleware; the
+Architecture page for internals and limitations; and the API page for the
+public reference.
