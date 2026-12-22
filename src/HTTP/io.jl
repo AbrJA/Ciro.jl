@@ -15,7 +15,8 @@ Required methods:
 - `io_running(io) -> Bool` — false once shutdown started (stop accepting and
   drain).
 - `io_read(io, st) -> Int` — arm one read into the connection's buffer.
-- `io_acquire_buffer(io) -> Vector{UInt8}` — pooled response buffer.
+- `io_acquire_buffer(io, st) -> Vector{UInt8}` — pooled/per-connection response
+  buffer.
 - `io_write(io, st, buf, len) -> Int` — queue a response; the adapter owns
   `buf` until the write completes and returns it to its pool.
 - `io_on_write(io, st, nbytes) -> Symbol` — advance a write completion:

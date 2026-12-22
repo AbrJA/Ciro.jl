@@ -107,8 +107,8 @@ const _status = Ciro.Interface.status
         catcher = DefaultCatcher()
         resp = intercept(catcher, ErrorException("secret internal info"), nothing)
         @test resp.status == 500
-        @test !contains(String(copy(resp.body)), "secret internal info")
-        @test String(copy(resp.body)) == "Internal Server Error"
+        @test !contains(String(resp.body), "secret internal info")
+        @test String(resp.body) == "Internal Server Error"
     end
 
     @testset "Context construction" begin
@@ -354,7 +354,7 @@ const _status = Ciro.Interface.status
         @test intercept(catcher, DivideError(), nothing).status == 500
         # Body must NOT contain exception message (OWASP)
         resp = intercept(catcher, ErrorException("secret token: xyz123"), nothing)
-        @test !contains(String(copy(resp.body)), "xyz123")
+        @test !contains(String(resp.body), "xyz123")
     end
 
     @testset "queryparams - various edge cases" begin
@@ -395,23 +395,69 @@ const _status = Ciro.Interface.status
         @test !method_not_allowed(rOk)
     end
 
-    @testset "Response body type stability" begin
-        @test text("hello").body isa Vector{UInt8}
-        @test html("<p>x</p>").body isa Vector{UInt8}
-        @test json("{}").body isa Vector{UInt8}
+    @testset "Response builders keep body/header types" begin
+        @test text("hello").body isa String
+        @test html("<p>x</p>").body isa String
+        @test json("{}").body isa String
         @test json(UInt8[0x7b, 0x7d]).body isa Vector{UInt8}
-        @test redirect("/x").body isa Vector{UInt8}
-        @test fail(500).body isa Vector{UInt8}
-        @test fail(400, "bad").body isa Vector{UInt8}
+        @test redirect("/x").body isa String
+        @test fail(500).body isa String
+        @test fail(400, "bad").body isa String
+        @test text("hello").headers isa Tuple
+        @test text("hello").headers == ("Content-Type" => "text/plain; charset=utf-8",)
     end
 
-    @testset "Response constructor from String" begin
+    @testset "Response constructor keeps types" begin
         r = Response(200, ["X" => "Y"], "hello")
-        @test r.body == Vector{UInt8}("hello")
+        @test r.body === "hello"
+        @test r.body isa String
         @test r.status == 200
+
+        sub = SubString("prefix-body", 8, 11)
+        rsub = Response(200, ("X" => "Y",), sub)
+        @test rsub.body === sub
+        @test rsub.headers == ("X" => "Y",)
 
         r2 = Response(204, Pair{String,String}[], "")
         @test isempty(r2.body)
+    end
+
+    @testset "Response header lookup is case-insensitive" begin
+        r = text("ok")
+        @test header(r, "content-type") == "text/plain; charset=utf-8"
+        @test header(r, "CONTENT-TYPE") == "text/plain; charset=utf-8"
+        @test hasheader(r, "content-type")
+        @test header(r, "x-missing", "d") == "d"
+        @test !hasheader(r, "x-missing")
+    end
+
+    @testset "Response rejects invalid framing headers" begin
+        @test_throws ArgumentError Response(200,
+            [("Content-Length" => "1"), ("content-length" => "1")], "a")
+        @test_throws ArgumentError Response(200, ("Transfer-Encoding" => "chunked",), "a")
+        @test_throws ArgumentError with_header(Response(200, ("Content-Length" => "1",), "a"),
+                                               "Content-Length" => "2")
+    end
+
+    @testset "with_header" begin
+        base = text("hi")
+        tagged = with_header(base, "X-Test" => "1")
+        @test tagged isa Response
+        @test tagged !== base
+        @test header(tagged, "X-Test") == "1"
+        @test header(tagged, "Content-Type") == "text/plain; charset=utf-8"
+        @test tagged.body === base.body
+        @test length(base.headers) == 1
+        @test header(base, "X-Test") == ""
+
+        vec = Response(200, ["A" => "1"], "b")
+        vec2 = with_header(vec, "B" => "2")
+        @test vec2.headers isa Vector{Pair{String,String}}
+        @test header(vec2, "B") == "2"
+        @test length(vec.headers) == 1
+
+        @test_throws ArgumentError with_header(base, "Bad\nName" => "x")
+        @test_throws ArgumentError with_header(base, "X" => "bad\nvalue")
     end
 
     @testset "Methods - from_string disambiguation" begin

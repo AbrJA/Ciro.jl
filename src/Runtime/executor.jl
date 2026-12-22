@@ -91,7 +91,7 @@ function _async_worker(ex::AsyncExecutor, jobs::Channel)
 end
 
 @noinline _shed_response()::Response =
-    Response(503, ["Content-Type" => "text/plain", "Retry-After" => "1"],
+    Response(503, ("Content-Type" => "text/plain", "Retry-After" => "1"),
              "Service Unavailable")
 
 function _submit_async!(ex::AsyncExecutor, catcher, handler, ctx::RequestContext, reply)

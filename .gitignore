@@ -3,6 +3,7 @@ Manifest.toml
 *.jl.cov
 *.jl.*.cov
 *.jl.mem
+*.jl.*.mem
 
 # Native build artifacts (built by `make -C lib`)
 lib/*.so
@@ -21,6 +22,10 @@ lib/*.dll
 /benchmarks/
 target/
 bench/
+
+# BinaryBuilder working dirs
+/build/
+/products/
 
 # Local scratch / runtime files
 /test_minimal.jl

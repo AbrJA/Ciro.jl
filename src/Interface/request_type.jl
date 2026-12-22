@@ -49,10 +49,79 @@ struct Request{M <: AbstractString, T <: AbstractString,
     minor_version :: UInt8
 end
 
-function _split_target(target::AbstractString)
+@inline _is_alpha_byte(b::UInt8)::Bool =
+    (UInt8('a') <= b <= UInt8('z')) || (UInt8('A') <= b <= UInt8('Z'))
+
+@inline function _is_scheme_byte(b::UInt8)::Bool
+    _is_alpha_byte(b) && return true
+    (UInt8('0') <= b <= UInt8('9')) && return true
+    return b == UInt8('+') || b == UInt8('-') || b == UInt8('.')
+end
+
+"""Index of the path start when `target` is an absolute-form URI, else 0."""
+@inline function _absolute_path_start(target::AbstractString)::Int
+    n = ncodeunits(target)
+    n < 4 && return 0
+    @inbounds _is_alpha_byte(codeunit(target, 1)) || return 0
+    i = 2
+    while i <= n
+        c = @inbounds codeunit(target, i)
+        c == UInt8(':') && break
+        _is_scheme_byte(c) || return 0
+        i += 1
+    end
+    (i + 2 <= n) || return 0
+    @inbounds (codeunit(target, i + 1) == UInt8('/') &&
+               codeunit(target, i + 2) == UInt8('/')) || return 0
+    j = i + 3
+    while j <= n
+        c = @inbounds codeunit(target, j)
+        (c == UInt8('/') || c == UInt8('?')) && break
+        j += 1
+    end
+    return j
+end
+
+"""Authority byte range of an absolute-form target (caller checked it is one)."""
+@inline function _absolute_authority_range(target::AbstractString)::UnitRange{Int}
+    n = ncodeunits(target)
+    i = 2
+    while i <= n && @inbounds(codeunit(target, i)) != UInt8(':')
+        i += 1
+    end
+    first_idx = i + 3
+    j = first_idx
+    while j <= n
+        c = @inbounds codeunit(target, j)
+        (c == UInt8('/') || c == UInt8('?')) && break
+        j += 1
+    end
+    return first_idx:(j - 1)
+end
+
+@inline function _split_target(target::AbstractString)
+    n = lastindex(target)
+    if n > 0 && @inbounds(codeunit(target, 1)) != UInt8('/')
+        start = _absolute_path_start(target)
+        if start != 0
+            # Empty path in an absolute-form URI is equivalent to "/": reuse the
+            # second slash of "scheme://" so the view keeps the same type.
+            slash2 = first(_absolute_authority_range(target)) - 1
+            q = findfirst('?', target)
+            if q === nothing
+                path = start > n ? SubString(target, slash2, slash2) :
+                                   SubString(target, start, n)
+                return (path, SubString(target, 1, 0))
+            end
+            path_end = prevind(target, q)
+            path = start > path_end ? SubString(target, slash2, slash2) :
+                                      SubString(target, start, path_end)
+            return (path, SubString(target, nextind(target, q), n))
+        end
+    end
     q = findfirst('?', target)
-    q === nothing && return (target, SubString(target, 1, 0))
-    return (target[1:prevind(target, q)], target[nextind(target, q):end])
+    q === nothing && return (SubString(target, 1, n), SubString(target, 1, 0))
+    return (SubString(target, 1, prevind(target, q)), SubString(target, nextind(target, q), n))
 end
 
 function Request(raw::PicoHTTPParser.Request)

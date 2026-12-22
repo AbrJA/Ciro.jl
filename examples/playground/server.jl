@@ -11,7 +11,7 @@
 # The UI can switch between them. Stop with Ctrl-C (graceful drain).
 #
 # Configuration (environment variables):
-#   CIRO_PORT=8080  CIRO_BACKEND=uring|sockets  CIRO_WORKERS=<threads>
+#   CIRO_PORT=8080  CIRO_BACKEND=auto|uring|sockets  CIRO_WORKERS=<threads>
 #   CIRO_TOKEN_MS=40  CIRO_THINK_MS=400  CIRO_ADMIN_TOKEN=demo-token
 #   CIRO_WORKER_THREADS=32
 
@@ -141,7 +141,7 @@ struct WithServiceHeader{H}
 end
 function (m::WithServiceHeader)(ctx::Context)
     resp = m.handler(ctx)
-    resp isa Response && push!(resp.headers, "X-Service" => SERVICE.name)
+    resp isa Response && (resp = with_header(resp, "X-Service" => SERVICE.name))
     return resp
 end
 
@@ -165,7 +165,7 @@ end
 function (m::WithCORS)(ctx::Context)
     resp = m.handler(ctx)
     if resp isa Response
-        push!(resp.headers, CORS_ORIGIN)
+        resp = with_header(resp, CORS_ORIGIN)
     elseif resp isa Stream
         push!(resp.headers, CORS_ORIGIN)   # serialized with the stream head
     end
@@ -234,7 +234,7 @@ difference.
 """
 function build_playground(;
     port::Int = 8080,
-    backend::Symbol = :uring,
+    backend::Symbol = :auto,
     executor::AbstractExecutor = AsyncExecutor(),
     admin_token::String = "demo-token",
     token_ms::Int = 40,
@@ -416,7 +416,7 @@ function main()
     # Positional args override the environment: `server.jl [port] [backend]`.
     port        = length(ARGS) >= 1 ? parse(Int, ARGS[1]) : _env_int("CIRO_PORT", 8080)
     backend     = length(ARGS) >= 2 ? Symbol(ARGS[2]) :
-                  Symbol(get(ENV, "CIRO_BACKEND", "uring"))
+                  Symbol(get(ENV, "CIRO_BACKEND", "auto"))
     nworkers    = _env_int("CIRO_WORKERS", Threads.nthreads())
     token_ms    = _env_int("CIRO_TOKEN_MS", 40)
     think_ms    = _env_int("CIRO_THINK_MS", 400)

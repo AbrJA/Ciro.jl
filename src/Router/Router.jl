@@ -3,7 +3,7 @@ module Router
 using ..Interface
 using ..Interface: Request, Response, Methods, AbstractRouter, RouteResult,
                    route!, Endpoint, matched, not_found,
-                   method_not_allowed, text, fail
+                   method_not_allowed, text, fail, _body_length
 
 export Trie, get!, post!, put!, delete!, patch!, head!, options!, group!, freeze!
 
@@ -60,21 +60,42 @@ end
     return true
 end
 
+const _NO_METHODS = (nothing, nothing, nothing, nothing, nothing, nothing, nothing)::NTuple{7, Any}
+
+@inline _method_index(method::UInt8)::Int =
+    (method == 0x00 || method > 0x07) ? 0 : Int(method)
+
+@inline function _get_method(handlers::NTuple{7, Any}, method::UInt8)
+    i = _method_index(method)
+    i == 0 && return nothing
+    return @inbounds handlers[i]
+end
+
+function _set_method(handlers::NTuple{7, Any}, method::UInt8, value)::NTuple{7, Any}
+    i = _method_index(method)
+    i == 0 && return handlers
+    return ntuple(j -> j == i ? value : handlers[j], 7)
+end
+
 mutable struct TrieNode
     children    :: Dict{String, TrieNode}
     param_child :: Union{Nothing, Tuple{ParamSpec, TrieNode}}
-    wildcard    :: Dict{UInt8, Any}
-    handlers    :: Dict{UInt8, Any}  # method -> handler
+    wildcard    :: NTuple{7, Any}
+    wmask       :: UInt8
+    handlers    :: NTuple{7, Any}
+    hmask       :: UInt8
 end
 
-TrieNode() = TrieNode(Dict{String,TrieNode}(), nothing, Dict{UInt8,Any}(), Dict{UInt8,Any}())
+TrieNode() = TrieNode(Dict{String, TrieNode}(), nothing, _NO_METHODS, 0x00, _NO_METHODS, 0x00)
 
 mutable struct Trie <: AbstractRouter
-    root :: TrieNode
+    root   :: TrieNode
     frozen :: Bool
+    static :: NTuple{7, Dict{String, Any}}
+    smask  :: UInt8
 end
 
-Trie() = Trie(TrieNode(), false)
+Trie() = Trie(TrieNode(), false, ntuple(_ -> Dict{String, Any}(), 7), 0x00)
 
 # Route Registration
 
@@ -93,7 +114,8 @@ function Interface.register!(trie::Trie, method::UInt8, pattern::String, handler
             end
             node = (node.param_child::Tuple{ParamSpec, TrieNode})[2]
         elseif seg == "*"
-            node.wildcard[method] = endpoint
+            node.wildcard = _set_method(node.wildcard, method, endpoint)
+            node.wmask |= Methods.bitmask(method)
             return trie
         else
             if !haskey(node.children, seg)
@@ -103,23 +125,26 @@ function Interface.register!(trie::Trie, method::UInt8, pattern::String, handler
         end
     end
 
-    node.handlers[method] = endpoint
+    node.handlers = _set_method(node.handlers, method, endpoint)
+    node.hmask |= Methods.bitmask(method)
 
     # Auto-generate HEAD from GET (RFC 9110 §9.3.2): the GET handler runs, but
     # the response is sent without a body and with the GET entity's
     # Content-Length, which is what HEAD must report.
-    if method == Methods.GET && !haskey(node.handlers, Methods.HEAD)
-        node.handlers[Methods.HEAD] = Endpoint(function(ctx)
+    if method == Methods.GET && _get_method(node.handlers, Methods.HEAD) === nothing
+        head_endpoint = Endpoint(function(ctx)
             resp = endpoint(ctx)
             # A stream is passed through: the HTTP layer sends headers only for
             # HEAD and never runs the body. Non-Response returns are normalized
             # exactly like dispatch does, so auto-HEAD cannot 500 on them.
             resp isa Stream && return resp
             resp isa Response || (resp = text(string(resp)))
-            headers = copy(resp.headers)
-            _set_content_length!(headers, length(resp.body))
+            headers = Pair{String,String}[k => v for (k, v) in resp.headers]
+            _set_content_length!(headers, _body_length(resp.body))
             return Response(resp.status, headers, UInt8[])
         end; metadata=endpoint.metadata, limits=endpoint.limits)
+        node.handlers = _set_method(node.handlers, Methods.HEAD, head_endpoint)
+        node.hmask |= Methods.bitmask(Methods.HEAD)
     end
 
     return trie
@@ -149,8 +174,28 @@ end
 end
 
 function Interface.freeze!(trie::Trie)
+    trie.frozen && return trie
     trie.frozen = true
+    trie.smask = _collect_static!(trie.static, trie.root, String[])
     return trie
+end
+
+function _collect_static!(out::NTuple{7, Dict{String, Any}}, node::TrieNode,
+                          segs::Vector{String})::UInt8
+    mask = node.hmask
+    if mask != 0x00
+        key = isempty(segs) ? "/" : "/" * join(segs, "/")
+        for i in 1:7
+            handler = node.handlers[i]
+            handler === nothing || (out[i][key] = handler)
+        end
+    end
+    for (seg, child) in node.children
+        push!(segs, seg)
+        mask |= _collect_static!(out, child, segs)
+        pop!(segs)
+    end
+    return mask
 end
 
 # Convenience registration
@@ -212,8 +257,13 @@ end
 function Interface.route!(trie::Trie, method::UInt8, path::AbstractString,
                           captures::C)::RouteResult where {C <: AbstractVector}
     empty!(captures)
-    len = ncodeunits(path)
 
+    if trie.frozen && (trie.smask & Methods.bitmask(method)) != 0x00
+        handler = get(@inbounds(trie.static[Int(method)]), path, nothing)
+        handler !== nothing && return RouteResult(handler, ())
+    end
+
+    len = ncodeunits(path)
     handler = _match_path(trie.root, path, 1, len, method, captures)
 
     if handler !== nothing
@@ -246,7 +296,7 @@ function _match_path(node::TrieNode, path::AbstractString, pos::Int, len::Int,
     end
 
     if pos > len
-        return get(node.handlers, method, nothing)
+        return _get_method(node.handlers, method)
     end
 
     seg_start = pos
@@ -275,7 +325,7 @@ function _match_path(node::TrieNode, path::AbstractString, pos::Int, len::Int,
     end
 
     # Priority 3: wildcard
-    wildcard_handler = get(node.wildcard, method, nothing)
+    wildcard_handler = _get_method(node.wildcard, method)
     if wildcard_handler !== nothing
         return wildcard_handler
     end
@@ -289,13 +339,7 @@ function _find_allowed_path(node::TrieNode, path::AbstractString, pos::Int, len:
         pos += 1
     end
 
-    if pos > len
-        mask = UInt8(0)
-        for m in keys(node.handlers)
-            mask |= Methods.bitmask(m)
-        end
-        return mask
-    end
+    pos > len && return node.hmask
 
     seg_start = pos
     while pos <= len && @inbounds(codeunit(path, pos)) != UInt8('/')
@@ -311,17 +355,13 @@ function _find_allowed_path(node::TrieNode, path::AbstractString, pos::Int, len:
 
     if node.param_child !== nothing
         (spec, pchild) = node.param_child
-        if _validate_param(String(seg), spec)
+        if _validate_param(seg, spec)
             result = _find_allowed_path(pchild, path, pos, len)
             result != 0x00 && return result
         end
     end
 
-    mask = UInt8(0)
-    for wildcard_method in keys(node.wildcard)
-        mask |= Methods.bitmask(wildcard_method)
-    end
-    return mask
+    return node.wmask
 end
 
 # Path Splitting (used only at registration time, not in hot path)

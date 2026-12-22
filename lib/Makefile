@@ -18,13 +18,15 @@ LIB     := ciro.so
 
 # Compiler flags
 CFLAGS_COMMON := -fPIC -std=c11 -Wall -Wextra -Wpedantic
-CFLAGS_RELEASE := -O3 -march=native -DNDEBUG
+# Empty by default so artifacts stay generic; local builds can pass e.g. ARCH_FLAGS=-march=native.
+ARCH_FLAGS    ?=
+CFLAGS_RELEASE := -O3 -DNDEBUG $(ARCH_FLAGS)
 CFLAGS_DEBUG   := -O0 -g3 -fsanitize=address,undefined
 
 # liburing linkage
 # Use pkg-config when available; fall back to plain -luring.
-URING_CFLAGS := $(shell pkg-config --cflags liburing 2>/dev/null)
-URING_LIBS   := $(shell pkg-config --libs   liburing 2>/dev/null || echo -luring)
+URING_CFLAGS ?= $(shell pkg-config --cflags liburing 2>/dev/null)
+URING_LIBS   ?= $(shell pkg-config --libs   liburing 2>/dev/null || echo -luring)
 
 # BinaryBuilder install path
 prefix  ?= $(abspath ..)
@@ -47,7 +49,7 @@ debug: check-deps
 	      -shared -o ciro_debug.so $(SRC) $(URING_LIBS)
 	@echo "Built: lib/ciro_debug.so (debug + asan)"
 
-install: all
+install: $(LIB)
 	@mkdir -p $(prefix)/lib
 	cp $(LIB) $(DESTLIB)
 	@echo "Installed: $(DESTLIB)"

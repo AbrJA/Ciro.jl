@@ -3,26 +3,39 @@
 """
     Response
 
-HTTP response with status code, headers, and body bytes.
-Body is stored as `Vector{UInt8}` for type stability on the serialization path.
+HTTP response with status code, headers, and body.
+
+`headers` and `body` keep the container/string type they are given: the
+builders (`text`, `html`, `json`, `fail`, `redirect`) return tuple headers and
+`String` bodies without copying, and `Response(status, headers, body)` stores
+whatever it receives (`String`, `SubString`, `StringView`, `Vector{UInt8}`,
+...). Serialization copies the body bytes straight into the write buffer.
 
 Header names must be RFC 9110 tokens and values must not contain CR, LF or NUL;
 violations throw `ArgumentError` at construction, which closes the header
-injection path before anything reaches the wire.
+injection path before anything reaches the wire. Use [`with_header`](@ref) to
+derive a response with an extra header without mutating the original.
 """
-struct Response
+struct Response{H,B}
     status  :: Int
-    headers :: Vector{Pair{String,String}}
-    body    :: Vector{UInt8}
+    headers :: H
+    body    :: B
 
-    function Response(status::Int, headers::Vector{Pair{String,String}}, body::Vector{UInt8})
+    function Response{H,B}(status::Int, headers, body) where {H,B}
         _validate_headers(headers)
-        return new(status, headers, body)
+        return new{H,B}(status, headers, body)
+    end
+
+    function Response{H,B}(status::Int, headers, body, ::Val{:trusted}) where {H,B}
+        return new{H,B}(status, headers, body)
     end
 end
 
-Response(status::Int, headers::Vector{Pair{String,String}}, body::String) =
-    Response(status, headers, Vector{UInt8}(body))
+@inline Response(status::Int, headers, body) =
+    Response{typeof(headers), typeof(body)}(status, headers, body)
+
+@inline _response(status::Int, headers, body) =
+    Response{typeof(headers), typeof(body)}(status, headers, body, Val(:trusted))
 
 @inline function _is_token_byte(b::UInt8)::Bool
     (UInt8('a') <= b <= UInt8('z')) && return true
@@ -33,7 +46,7 @@ Response(status::Int, headers::Vector{Pair{String,String}}, body::String) =
                  UInt8('^'), UInt8('_'), UInt8('`'), UInt8('|'), UInt8('~'))
 end
 
-@inline function _valid_header_name(k::String)::Bool
+@inline function _valid_header_name(k::AbstractString)::Bool
     isempty(k) && return false
     for i in 1:ncodeunits(k)
         _is_token_byte(@inbounds codeunit(k, i)) || return false
@@ -41,7 +54,7 @@ end
     return true
 end
 
-@inline function _valid_header_value(v::String)::Bool
+@inline function _valid_header_value(v::AbstractString)::Bool
     for i in 1:ncodeunits(v)
         b = @inbounds codeunit(v, i)
         (b == 0x0d || b == 0x0a || b == 0x00) && return false
@@ -49,43 +62,60 @@ end
     return true
 end
 
-function _validate_headers(headers::Vector{Pair{String,String}})
+function _validate_headers(headers)
+    cl_seen = false
     for (k, v) in headers
         _valid_header_name(k) ||
             throw(ArgumentError("invalid HTTP header name: $(repr(k))"))
         _valid_header_value(v) ||
             throw(ArgumentError("invalid HTTP header value for '$k': CR/LF/NUL are not allowed"))
+        if _hdr_key_eq(k, "Content-Length")
+            cl_seen && throw(ArgumentError("multiple Content-Length headers are not allowed"))
+            cl_seen = true
+        elseif _hdr_key_eq(k, "Transfer-Encoding")
+            throw(ArgumentError("Transfer-Encoding is not allowed in a Response; use stream() for chunked bodies"))
+        end
     end
     return nothing
 end
 
+"Byte length of a response body (`AbstractString` or byte vector)."
+@inline _body_length(body::AbstractString)::Int = sizeof(body)
+@inline _body_length(body::AbstractVector{UInt8})::Int = length(body)
+
 # Response Builders
 
-function text(body::String; status::Int=200)
-    Response(status, ["Content-Type" => "text/plain; charset=utf-8"], body)
+const _TEXT_HEADERS = ("Content-Type" => "text/plain; charset=utf-8",)
+const _HTML_HEADERS = ("Content-Type" => "text/html; charset=utf-8",)
+const _JSON_HEADERS = ("Content-Type" => "application/json; charset=utf-8",)
+const _PLAIN_HEADERS = ("Content-Type" => "text/plain",)
+
+text(body::String; status::Int=200) = _response(status, _TEXT_HEADERS, body)
+html(body::String; status::Int=200) = _response(status, _HTML_HEADERS, body)
+json(body::String; status::Int=200) = _response(status, _JSON_HEADERS, body)
+json(body::Vector{UInt8}; status::Int=200) = _response(status, _JSON_HEADERS, body)
+redirect(url::String; status::Int=302) = Response(status, ("Location" => url,), "")
+fail(status::Int, message::String="") = _response(status, _PLAIN_HEADERS, message)
+
+"""
+    with_header(response::Response, header::Pair) -> Response
+
+Return a new `Response` with `header` appended. Tuple headers are extended
+into a new tuple; vector headers are copied first. The original response is
+never mutated.
+"""
+function with_header(response::Response, header::Pair)
+    return Response(response.status, _with_header(response.headers, header), response.body)
 end
 
-function html(body::String; status::Int=200)
-    Response(status, ["Content-Type" => "text/html; charset=utf-8"], body)
+@inline _with_header(headers::Tuple, header::Pair) = (headers..., header)
+function _with_header(headers::AbstractVector, header::Pair)
+    out = copy(headers)
+    push!(out, header)
+    return out
 end
 
-function json(body::String; status::Int=200)
-    Response(status, ["Content-Type" => "application/json; charset=utf-8"], body)
-end
-
-function json(body::Vector{UInt8}; status::Int=200)
-    Response(status, ["Content-Type" => "application/json; charset=utf-8"], body)
-end
-
-function redirect(url::String; status::Int=302)
-    Response(status, ["Location" => url], "")
-end
-
-function fail(status::Int, message::String="")
-    Response(status, ["Content-Type" => "text/plain"], message)
-end
-
-export Response, text, html, json, redirect, fail
+export Response, text, html, json, redirect, fail, with_header
 
 # Status Line Constants
 
@@ -107,6 +137,7 @@ const STATUS = let
     v[422] = "HTTP/1.1 422 Unprocessable Entity\r\n"
     v[429] = "HTTP/1.1 429 Too Many Requests\r\n"
     v[500] = "HTTP/1.1 500 Internal Server Error\r\n"
+    v[501] = "HTTP/1.1 501 Not Implemented\r\n"
     v[502] = "HTTP/1.1 502 Bad Gateway\r\n"
     v[503] = "HTTP/1.1 503 Service Unavailable\r\n"
     Tuple(v)

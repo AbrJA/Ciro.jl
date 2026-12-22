@@ -31,13 +31,15 @@ const _LIB_AVAILABLE = Ref(false)
 function __init__()
     _LIB_AVAILABLE[] = isfile(_LIB)
     if !_LIB_AVAILABLE[] && Sys.islinux()
-        @warn """Ciro: native library not found at $_LIB
-        The io_uring backend requires compiling the C library:
-          cd lib && make
-        Without it, `start!()` will fail."""
+        @warn """Ciro: native io_uring library not found at $_LIB
+        backend=:auto will use the portable :sockets backend.
+        To enable io_uring, compile the C library: cd lib && make"""
     end
     return
 end
+
+"""Whether the native io_uring backend can be used on this platform."""
+@inline io_uring_available()::Bool = Sys.islinux() && _LIB_AVAILABLE[]
 
 include("types.jl")
 include("connection.jl")
@@ -79,7 +81,7 @@ function stop_backend!(::IOUringBackend)
 end
 
 # Public API
-export IOUringBackend,
+export IOUringBackend, io_uring_available,
        Engine, Connection, ConnectionPool, BufferPool,
        EventType, ACCEPT, READ, WRITE,
        CompletionEvent,

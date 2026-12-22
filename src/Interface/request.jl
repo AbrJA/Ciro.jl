@@ -18,7 +18,7 @@ end
 
 @inline function header(resp::Response, key::String, default::String="")::String
     for (k, v) in resp.headers
-        k == key && return v
+        _hdr_key_eq(k, key) && return v
     end
     return default
 end
@@ -35,7 +35,7 @@ end
 
 @inline function hasheader(resp::Response, key::String)::Bool
     for (k, _) in resp.headers
-        k == key && return true
+        _hdr_key_eq(k, key) && return true
     end
     return false
 end
