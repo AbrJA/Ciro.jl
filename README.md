@@ -11,30 +11,19 @@ and responses are often streamed.
 
 ## Features
 
-- **io_uring backend** (Linux): one ring per Julia thread, thread-per-core,
-  `SO_REUSEPORT`, completion-based reads and writes.
-- **Portable Sockets backend**: blocking sockets with one task per connection
-  and no native dependencies. `backend=:auto` (the default) picks io_uring on
-  Linux when the native library is present and Sockets everywhere else.
-- **One request pipeline**: both servers and the transport-free `Application`
-  call `Runtime.dispatch`, so the test surface and the served path stay the
-  same.
+- **Two I/O backends**: io_uring on Linux (thread-per-core, `SO_REUSEPORT`)
+  and portable Sockets elsewhere. `backend=:auto` (the default) selects the
+  best available backend.
 - **Zero-copy request views**: method, target, headers and body point into the
-  connection buffer. Handlers copy what they need to keep.
-- **Async executor**: slow handlers run on a bounded worker pool, with
-  automatic copy-on-escape and `503` shedding when the queue is full.
-- **Streaming and Server-Sent Events**: chunked responses with per-chunk
-  backpressure; a disconnected client releases its worker.
-- **Telemetry**: `ServerMetrics` counters, `AccessLog`, and an
-  `AbstractTelemetry` interface for custom metrics or tracing.
-- **HTTP/1.1 checks and limits**: header/body/idle timeouts, body and
-  connection caps, rejection of obs-fold, duplicate `Content-Length` and
-  CL+TE, `Expect: 100-continue`, `Host` validation, absolute-form targets,
-  `OPTIONS *`, `HEAD`/`204`/`304` handling, and `501` for unimplemented
-  methods.
-- **Graceful shutdown**: `stop!` (or SIGINT) stops accepting, flushes in-flight
-  writes, closes idle connections, and drains within `shutdown_timeout`.
+  connection buffer.
+- **Async execution and streaming**: a bounded worker pool with `503` shedding,
+  chunked streaming, Server-Sent Events, and per-chunk backpressure.
+- **HTTP/1.1 checks and limits**: timeouts, body/connection caps, `Host` and
+  framing validation, `Expect: 100-continue`, `HEAD`/`204`/`304` handling, and
+  `501` for unimplemented methods.
 - **Trie router**: typed parameters, groups, wildcards, and `405` with `Allow`.
+- **Telemetry and shutdown**: `ServerMetrics`, `AccessLog`, custom
+  `AbstractTelemetry`, and graceful draining.
 
 ## Requirements
 
@@ -75,19 +64,6 @@ post!(router, "/predict", ctx -> json("""{"prediction":0.42}"""))
 # Sockets backend elsewhere.
 server = Server(; router, port=8080)
 start!(server)
-```
-
-### Playground example
-
-[`examples/playground`](examples/playground) is a small app that exercises the
-library end to end: routing, typed params, SSE and chunked streaming, async
-and sync executors, per-route limits, telemetry, and admin endpoints. See
-[`examples/README.md`](examples/README.md) for details.
-
-```bash
-julia --project=. --threads=8 examples/playground/server.jl
-# async executor  http://localhost:8080
-# sync executor   http://localhost:8081   (same routes; shows blocking)
 ```
 
 ## Configuration and Limits
@@ -347,22 +323,14 @@ ones that start a server) are also executed by the tests.
 
 ## Status and Limitations
 
-- io_uring is Linux-only. `backend=:auto` (the default) uses io_uring on Linux
-  when `lib/ciro.so` is present and the Sockets backend elsewhere; force one
-  with `backend=:uring` or `backend=:sockets`. The Sockets backend uses a
-  single accept loop (ignores `nworkers`), blocking writes without a send
-  timeout, and resolves IP literals or hostnames (preferring IPv4).
-- SIGTERM cannot be intercepted by Julia code (the runtime swallows it). Stop
-  with `stop!` from another task or SIGINT (`docker stop --signal=SIGINT`,
-  systemd `KillSignal=SIGINT`).
-- HTTP/1.1 only; no TLS or HTTP/2 in the core (terminate TLS at a reverse
-  proxy).
-- Route parameters are zero-allocation on the served path (ranges into the
-  request path, resolved by `param`; use `copy(ctx)` to retain). The public
-  `route` helper returns owned strings. Streaming and SSE require
-  `AsyncExecutor` and hold one worker per open stream.
-- The io_uring backend is currently built from source with `make -C lib`;
-  prebuilt JLL artifacts are in progress.
+- io_uring is Linux-only and needs the native library; `backend=:auto` falls
+  back to Sockets elsewhere. The Sockets backend uses one accept loop (ignores
+  `nworkers`) and blocking writes without a send timeout.
+- SIGTERM cannot be intercepted by Julia code; stop with `stop!` or SIGINT.
+- HTTP/1.1 only; no TLS or HTTP/2 (terminate TLS at a reverse proxy).
+- Streaming and SSE require `AsyncExecutor` and hold one worker per open
+  stream. Request views are valid only during the handler; use `copy(ctx)` to
+  retain them.
 
 ## License
 

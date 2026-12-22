@@ -3,7 +3,7 @@ using Ciro
 
 @testset "README examples" begin
     readme = read(joinpath(@__DIR__, "..", "README.md"), String)
-    blocks = [m.captures[1] for m in eachmatch(r"```julia\n(.*?)```"s, readme)]
+    blocks = [m.captures[1] for m in eachmatch(r"```julia\r?\n(.*?)```"s, readme)]
     @test !isempty(blocks)
 
     # Each block is self-contained; skip installation and blocks that block on
