@@ -141,7 +141,7 @@ struct WithServiceHeader{H}
 end
 function (m::WithServiceHeader)(ctx::Context)
     resp = m.handler(ctx)
-    resp isa Response && push!(resp.headers, "X-Service" => SERVICE.name)
+    resp isa Response && (resp = with_header(resp, "X-Service" => SERVICE.name))
     return resp
 end
 
@@ -165,7 +165,7 @@ end
 function (m::WithCORS)(ctx::Context)
     resp = m.handler(ctx)
     if resp isa Response
-        push!(resp.headers, CORS_ORIGIN)
+        resp = with_header(resp, CORS_ORIGIN)
     elseif resp isa Stream
         push!(resp.headers, CORS_ORIGIN)   # serialized with the stream head
     end

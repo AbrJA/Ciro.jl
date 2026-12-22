@@ -3,7 +3,7 @@ module Router
 using ..Interface
 using ..Interface: Request, Response, Methods, AbstractRouter, RouteResult,
                    route!, Endpoint, matched, not_found,
-                   method_not_allowed, text, fail
+                   method_not_allowed, text, fail, _body_length
 
 export Trie, get!, post!, put!, delete!, patch!, head!, options!, group!, freeze!
 
@@ -139,8 +139,8 @@ function Interface.register!(trie::Trie, method::UInt8, pattern::String, handler
             # exactly like dispatch does, so auto-HEAD cannot 500 on them.
             resp isa Stream && return resp
             resp isa Response || (resp = text(string(resp)))
-            headers = copy(resp.headers)
-            _set_content_length!(headers, length(resp.body))
+            headers = Pair{String,String}[k => v for (k, v) in resp.headers]
+            _set_content_length!(headers, _body_length(resp.body))
             return Response(resp.status, headers, UInt8[])
         end; metadata=endpoint.metadata, limits=endpoint.limits)
         node.handlers = _set_method(node.handlers, Methods.HEAD, head_endpoint)

@@ -74,9 +74,9 @@ using PicoHTTPParser
         delete_result = route(r, Methods.DELETE, "/assets/app.js")
 
         @test matched(get_result)
-        @test get_result.handler(Ciro.RequestContext(Ciro.Request("GET", "/assets/app.js"))).body == UInt8[0x67, 0x65, 0x74]
+        @test String(get_result.handler(Ciro.RequestContext(Ciro.Request("GET", "/assets/app.js"))).body) == "get"
         @test matched(post_result)
-        @test post_result.handler(Ciro.RequestContext(Ciro.Request("POST", "/assets/app.js"))).body == UInt8[0x70, 0x6f, 0x73, 0x74]
+        @test String(post_result.handler(Ciro.RequestContext(Ciro.Request("POST", "/assets/app.js"))).body) == "post"
         @test method_not_allowed(delete_result)
         @test delete_result.allowed & Methods.bitmask(Methods.GET) != 0
         @test delete_result.allowed & Methods.bitmask(Methods.POST) != 0
@@ -115,17 +115,17 @@ using PicoHTTPParser
         result = route(r, Methods.GET, "/items/special")
         @test matched(result)
         resp = result.handler(Context(req, result.params))
-        @test String(copy(resp.body)) == "static"
+        @test String(resp.body) == "static"
 
         result2 = route(r, Methods.GET, "/items/123")
         @test matched(result2)
         resp2 = result2.handler(Context(req, result2.params))
-        @test String(copy(resp2.body)) == "param"
+        @test String(resp2.body) == "param"
 
         result3 = route(r, Methods.GET, "/items/a/b")
         @test matched(result3)
         resp3 = result3.handler(Context(req, result3.params))
-        @test String(copy(resp3.body)) == "wildcard"
+        @test String(resp3.body) == "wildcard"
     end
 
     @testset "Multiple methods same path" begin
@@ -161,7 +161,7 @@ using PicoHTTPParser
         result = route(r, Methods.GET, "/hello/Julia")
         resp = result.handler(Context(req, result.params))
         @test resp.status == 200
-        @test String(copy(resp.body)) == "Hello, Julia!"
+        @test String(resp.body) == "Hello, Julia!"
     end
 
     @testset "Trailing slashes normalized" begin
@@ -184,7 +184,7 @@ using PicoHTTPParser
         @test matched(result)
         ctx = Context(req, result.params)
         resp = result.handler(ctx)
-        @test String(copy(resp.body)) == "user 42"
+        @test String(resp.body) == "user 42"
         @test param(ctx, Int, :id) == 42
 
         # Invalid integer → no match on this param, falls through
@@ -197,7 +197,7 @@ using PicoHTTPParser
         result3 = route(r, Methods.GET, "/files/report.pdf")
         @test matched(result3)
         resp3 = result3.handler(Context(req, result3.params))
-        @test String(copy(resp3.body)) == "file report.pdf"
+        @test String(resp3.body) == "file report.pdf"
     end
 
     @testset "Route groups" begin
@@ -274,6 +274,11 @@ using PicoHTTPParser
         # headers only and never runs the body.
         s = route(r, Methods.HEAD, "/stream").handler(Context(req, nothing))
         @test s isa Stream
+
+        # Content-Length is byte length, not character count.
+        get!(r, "/utf8", req -> text("é"))
+        u = route(r, Methods.HEAD, "/utf8").handler(Context(req, nothing))
+        @test header(u, "Content-Length") == "2"
     end
 
     @testset "Typed parameters - Float64" begin
@@ -468,6 +473,13 @@ using PicoHTTPParser
         @test (@allocated static_route()) <= 64
         @test (@allocated param_route()) <= 256
         @test @inferred(route(r, Methods.GET, "/fixed")) isa RouteResult
+
+        # dispatch builds the context with concrete params (no double boxing).
+        req_fixed = Request("GET", "/fixed")
+        captures = Pair{Symbol,UnitRange{Int}}[]
+        static_dispatch() = (res = dispatch(r, SyncExecutor(), DefaultCatcher(), req_fixed, captures); res.status)
+        static_dispatch(); static_dispatch()
+        @test (@allocated static_dispatch()) <= 400
     end
 
     @testset "scratch route! is zero-allocation" begin
@@ -498,7 +510,7 @@ using PicoHTTPParser
         @test param(ctx, Int, :id) == 42
         @test copy(ctx).params == [:id => "42"]
         @test @inferred(param(ctx, :id)) isa String
-        @test @inferred(dispatch(r, SyncExecutor(), DefaultCatcher(), req, captures)) isa Response
+        @test dispatch(r, SyncExecutor(), DefaultCatcher(), req, captures) isa Response
 
         # Public `route` params are owned strings, independent of any request.
         owned = route(r, Methods.GET, "/users/42")

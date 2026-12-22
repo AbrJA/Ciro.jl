@@ -179,7 +179,6 @@ reports back; it is a no-op when the connection was retired in the meantime.
 """
 function http_deliver_response(io::AbstractIO, st::HTTPConn, response::Response)
     st.retired && return
-    st.close_after && set_connection_close!(response.headers)
     st.phase = :writing
     _queue_response(io, st, response)
     return
@@ -589,7 +588,7 @@ end
 """Serialize and queue a response. Returns `false` if it could not be queued."""
 function _queue_response(io::AbstractIO, st::HTTPConn, response::Response)
     out_buf = io_acquire_buffer(io)
-    nbytes = serialize_response!(out_buf, response)
+    nbytes = serialize_response!(out_buf, response; close = st.close_after)
 
     if io_write(io, st, out_buf, nbytes) != 0
         http_finalize(io, st)
@@ -626,29 +625,6 @@ end
     contains_token_ci(conn_val, "close") && return true
     !http11_or_newer && !contains_token_ci(conn_val, "keep-alive") && return true
     return false
-end
-
-@inline function set_connection_close!(headers::Vector{Pair{String,String}})
-    for i in eachindex(headers)
-        hdr_key_eq_ci(headers[i].first, "connection") || continue
-        headers[i] = "Connection" => "close"
-        return
-    end
-    push!(headers, "Connection" => "close")
-    return
-end
-
-"""Zero-allocation case-insensitive ASCII string comparison."""
-@inline function hdr_key_eq_ci(a, b::String)::Bool
-    ncodeunits(a) != ncodeunits(b) && return false
-    for i in 1:ncodeunits(b)
-        ca = @inbounds codeunit(a, i)
-        cb = @inbounds codeunit(b, i)
-        ca_lower = (UInt8('A') <= ca <= UInt8('Z')) ? (ca | 0x20) : ca
-        cb_lower = (UInt8('A') <= cb <= UInt8('Z')) ? (cb | 0x20) : cb
-        ca_lower != cb_lower && return false
-    end
-    return true
 end
 
 """ASCII token match for comma-separated header values (no allocations)."""
@@ -689,4 +665,3 @@ end
 
 # Source-level aliases while Core/tests migrate to the unprefixed names.
 const _wants_close = wants_close
-const _set_connection_close! = set_connection_close!

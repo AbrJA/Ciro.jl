@@ -51,6 +51,31 @@ using PicoHTTPParser
         n = Ciro.Core.serialize_response!(small_buf, resp)
         @test n > 100_000
         @test length(small_buf) >= n
+
+        # String and view bodies: Content-Length is byte length.
+        resp = text("héllo")
+        n = Ciro.Core.serialize_response!(buf, resp)
+        output = String(copy(buf[1:n]))
+        @test contains(output, "Content-Length: 6\r\n")
+        @test endswith(output, "\r\n\r\nhéllo")
+
+        sub = SubString("prefix-body", 8, 11)
+        resp = Response(200, ("X" => "Y",), sub)
+        n = Ciro.Core.serialize_response!(buf, resp)
+        output = String(copy(buf[1:n]))
+        @test endswith(output, "\r\n\r\nbody")
+
+        # close=true emits one Connection: close, replacing a user Connection header.
+        resp = Response(200, ("Connection" => "keep-alive", "X" => "1"), "ok")
+        n = Ciro.Core.serialize_response!(buf, resp; close = true)
+        output = String(copy(buf[1:n]))
+        @test count("Connection: close", output) == 1
+        @test !contains(output, "keep-alive")
+
+        n = Ciro.Core.serialize_response!(buf, resp)
+        output = String(copy(buf[1:n]))
+        @test contains(output, "Connection: keep-alive\r\n")
+        @test !contains(output, "Connection: close")
     end
 
     @testset "Server construction" begin
@@ -101,7 +126,7 @@ using PicoHTTPParser
         req = PicoHTTPParser.parse_request(raw)
         resp = Ciro.Core._dispatch(server, req)
         @test resp.status == 200
-        @test String(copy(resp.body)) == "200"
+        @test String(resp.body) == "200"
 
         raw2 = Vector{UInt8}("GET /missing HTTP/1.1\r\nHost: x\r\n\r\n")
         req2 = PicoHTTPParser.parse_request(raw2)
@@ -112,14 +137,14 @@ using PicoHTTPParser
         req3 = PicoHTTPParser.parse_request(raw3)
         resp3 = Ciro.Core._dispatch(server, req3)
         @test resp3.status == 500
-        @test !contains(String(copy(resp3.body)), "boom")
+        @test !contains(String(resp3.body), "boom")
 
         # Non-Response returns get text() wrapped
         raw4 = Vector{UInt8}("GET /bad-return HTTP/1.1\r\nHost: x\r\n\r\n")
         req4 = PicoHTTPParser.parse_request(raw4)
         resp4 = Ciro.Core._dispatch(server, req4)
         @test resp4.status == 200
-        @test String(copy(resp4.body)) == "42"
+        @test String(resp4.body) == "42"
 
         raw5 = Vector{UInt8}("POST /ok HTTP/1.1\r\nHost: x\r\n\r\n")
         req5 = PicoHTTPParser.parse_request(raw5)
@@ -138,7 +163,7 @@ using PicoHTTPParser
         req = PicoHTTPParser.parse_request(raw)
         resp = Ciro.Core._dispatch(server, req)
         @test resp.status == 200
-        @test String(copy(resp.body)) == "found"
+        @test String(resp.body) == "found"
     end
 
     @testset "Connection close detection" begin
@@ -212,7 +237,7 @@ using PicoHTTPParser
         req = PicoHTTPParser.parse_request(raw)
         resp = Ciro.Core._dispatch(server, req)
         @test resp.status == 200
-        @test String(copy(resp.body)) == """{"id":42}"""
+        @test String(resp.body) == """{"id":42}"""
     end
 
     @testset "Custom catcher" begin
@@ -229,7 +254,7 @@ using PicoHTTPParser
         req = PicoHTTPParser.parse_request(raw)
         resp = Ciro.Core._dispatch(server, req)
         @test resp.status == 503
-        @test contains(String(copy(resp.body)), "ErrorException")
+        @test contains(String(resp.body), "ErrorException")
     end
 
     @testset "HTTP Date header format" begin
@@ -273,13 +298,13 @@ using PicoHTTPParser
         req = PicoHTTPParser.parse_request(raw_patch)
         resp = Ciro.Core._dispatch(server, req)
         @test resp.status == 200
-        @test String(copy(resp.body)) == "patched"
+        @test String(resp.body) == "patched"
 
         raw_opts = Vector{UInt8}("OPTIONS /r HTTP/1.1\r\nHost: x\r\n\r\n")
         req2 = PicoHTTPParser.parse_request(raw_opts)
         resp2 = Ciro.Core._dispatch(server, req2)
         @test resp2.status == 200
-        @test String(copy(resp2.body)) == "options"
+        @test String(resp2.body) == "options"
     end
 
     @testset "Async executor worker cap" begin
@@ -321,7 +346,7 @@ using PicoHTTPParser
         # verifies the 413 response builder used there.
         resp_413 = fail(413, "Content Too Large")
         @test resp_413.status == 413
-        @test String(copy(resp_413.body)) == "Content Too Large"
+        @test String(resp_413.body) == "Content Too Large"
     end
 
     @testset "_wants_close - case insensitive" begin
@@ -410,7 +435,7 @@ using PicoHTTPParser
             req = PicoHTTPParser.parse_request(raw)
             resp = Ciro.Core._dispatch(server, req)
             @test resp.status == 200
-            @test String(copy(resp.body)) == "$i"
+            @test String(resp.body) == "$i"
         end
     end
 
@@ -427,7 +452,7 @@ using PicoHTTPParser
         req = PicoHTTPParser.parse_request(raw)
         resp = Ciro.Core._dispatch(server, req)
         @test resp.status == 200
-        @test String(copy(resp.body)) == "{\"count\":3}"
+        @test String(resp.body) == "{\"count\":3}"
     end
 
     @testset "Custom logger integration" begin

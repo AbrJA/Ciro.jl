@@ -42,7 +42,7 @@ export RequestContext, Context, Request, Response, Endpoint, RouteResult, Method
 export RouteLimits, route_limits
 
 # Response builders
-export text, html, json, redirect, fail
+export text, html, json, redirect, fail, with_header
 export Stream, StreamWriter, StreamClosedError, stream, sse, sse_comment
 
 # Request access

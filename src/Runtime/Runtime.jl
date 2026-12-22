@@ -126,12 +126,21 @@ function dispatch(router::AbstractRouter, executor::AbstractExecutor,
 
     if method_not_allowed(result)
         allow_str = Methods.allow_header(result.allowed)
-        return Response(405, ["Allow" => allow_str, "Content-Type" => "text/plain"],
+        return Response(405, ("Allow" => allow_str, "Content-Type" => "text/plain"),
                         "Method Not Allowed")
     end
 
-    ctx = RequestContext(request, result.params)
-    return _invoke(executor, catcher, result.handler, ctx)
+    handler = result.handler
+    params = result.params
+    if params === ()
+        return _invoke(executor, catcher, handler, RequestContext(request, ()))
+    elseif params isa Vector{Pair{Symbol,UnitRange{Int}}}
+        return _invoke(executor, catcher, handler, RequestContext(request, params))
+    elseif params isa Vector{Pair{Symbol,String}}
+        return _invoke(executor, catcher, handler, RequestContext(request, params))
+    else
+        return _invoke(executor, catcher, handler, RequestContext(request, params))
+    end
 end
 
 dispatch(router::AbstractRouter, executor::AbstractExecutor,
@@ -194,7 +203,7 @@ function dispatch_async(router::AbstractRouter, executor::AbstractExecutor,
 
     if method_not_allowed(result)
         allow_str = Methods.allow_header(result.allowed)
-        reply(Response(405, ["Allow" => allow_str, "Content-Type" => "text/plain"],
+        reply(Response(405, ("Allow" => allow_str, "Content-Type" => "text/plain"),
                        "Method Not Allowed"))
         return true
     end
