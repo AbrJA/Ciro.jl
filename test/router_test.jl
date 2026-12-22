@@ -508,6 +508,49 @@ using PicoHTTPParser
         @test isempty(route(r, Methods.GET, "/fixed").params)
     end
 
+    @testset "frozen static fast path" begin
+        r = Trie()
+        get!(r, "/api/v1/models", ctx -> text("list"))
+        post!(r, "/api/v1/models", ctx -> text("create"))
+        get!(r, "/api/v1/models/:id::Int", ctx -> text("item"))
+        get!(r, "/api/v1/files/*", ctx -> text("file"))
+        get!(r, "/", ctx -> text("root"))
+        freeze!(r)
+
+        @test matched(route(r, Methods.GET, "/api/v1/models"))
+        @test matched(route(r, Methods.POST, "/api/v1/models"))
+        @test matched(route(r, Methods.HEAD, "/api/v1/models"))
+        @test matched(route(r, Methods.GET, "/"))
+        @test matched(route(r, Methods.GET, "/api/v1/models/7"))
+        @test matched(route(r, Methods.GET, "/api/v1/files/a/b"))
+        @test matched(route(r, Methods.GET, "/api/v1/models/"))
+        @test matched(route(r, Methods.GET, "//api//v1//models"))
+        @test not_found(route(r, Methods.GET, "/nope"))
+
+        # A static path missing the method still falls back to param/wildcard routes.
+        r2 = Trie()
+        get!(r2, "/users/new", ctx -> text("form"))
+        post!(r2, "/users/:id", ctx -> text("update"))
+        get!(r2, "/files/readme", ctx -> text("readme"))
+        delete!(r2, "/files/*", ctx -> text("delete-file"))
+        freeze!(r2)
+
+        @test matched(route(r2, Methods.GET, "/users/new"))
+        @test matched(route(r2, Methods.POST, "/users/new"))
+        @test matched(route(r2, Methods.GET, "/files/readme"))
+        @test matched(route(r2, Methods.DELETE, "/files/readme"))
+
+        r3 = Trie()
+        get!(r3, "/only", ctx -> text("g"))
+        post!(r3, "/only", ctx -> text("p"))
+        freeze!(r3)
+        res = route(r3, Methods.DELETE, "/only")
+        @test method_not_allowed(res)
+        @test (res.allowed & Methods.bitmask(Methods.GET)) != 0
+        @test (res.allowed & Methods.bitmask(Methods.POST)) != 0
+        @test (res.allowed & Methods.bitmask(Methods.HEAD)) != 0
+    end
+
     @testset "per-route limits" begin
         r = Trie()
         get!(r, "/small", _ -> text("s");
