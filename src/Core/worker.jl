@@ -24,35 +24,40 @@ end
 
 abstract type _Outbound end
 
-struct _Reply <: _Outbound
-    st      :: HTTPConn
+struct _Reply{S <: HTTPConn} <: _Outbound
+    st      :: S
     gen     :: UInt64
     payload :: Response
 end
 
-struct _StreamBegin <: _Outbound
-    st     :: HTTPConn
+struct _StreamBegin{S <: HTTPConn} <: _Outbound
+    st     :: S
     gen    :: UInt64
     stream :: Stream
     ack    :: Channel{Bool}
 end
 
-struct _StreamChunk <: _Outbound
-    st    :: HTTPConn
+struct _StreamChunk{S <: HTTPConn} <: _Outbound
+    st    :: S
     gen   :: UInt64
     bytes :: Vector{UInt8}
     ack   :: Channel{Bool}
 end
 
-struct _StreamEnd <: _Outbound
-    st  :: HTTPConn
+struct _StreamEnd{S <: HTTPConn} <: _Outbound
+    st  :: S
     gen :: UInt64
 end
 
-@inline function _close_ack(msg::_Outbound)
-    if msg isa _StreamBegin || msg isa _StreamChunk
-        isopen(msg.ack) && close(msg.ack)
-    end
+const _OutboundMsg{S} = Union{_Reply{S}, _StreamBegin{S}, _StreamChunk{S}, _StreamEnd{S}}
+
+@inline _close_ack(::_Outbound) = nothing
+@inline function _close_ack(msg::_StreamBegin)
+    isopen(msg.ack) && close(msg.ack)
+    return
+end
+@inline function _close_ack(msg::_StreamChunk)
+    isopen(msg.ack) && close(msg.ack)
     return
 end
 
@@ -85,8 +90,8 @@ body ends or the connection is gone; the event loop fails the handshake by
 closing `ack`. `is_head` is captured on the event-loop thread so the worker
 never reads connection state cross-thread.
 """
-function _run_stream(outbound::Channel, st::HTTPConn, gen::UInt64, stream::Stream,
-                     is_head::Bool)
+function _run_stream(outbound::Channel, st::S, gen::UInt64, stream::Stream,
+                     is_head::Bool) where {S <: HTTPConn}
     ack = Channel{Bool}(1)
     try
         put!(outbound, _StreamBegin(st, gen, stream, ack))
@@ -158,7 +163,7 @@ mutable struct UringIO{S <: Server} <: AbstractIO
     free      :: Vector{HTTPConn{Connection}}
     last_sweep:: Float64
     stop_time :: Float64
-    replies   :: Channel{_Outbound}
+    replies   :: Channel{_OutboundMsg{HTTPConn{Connection}}}
 end
 
 function UringIO(server::S, engine::Engine) where {S <: Server}
@@ -169,7 +174,7 @@ function UringIO(server::S, engine::Engine) where {S <: Server}
                       Dict{Ptr{Cvoid}, HTTPConn{Connection}}(),
                       Dict{Ptr{Cvoid}, ConnEntry}(),
                       HTTPConn{Connection}[], 0.0, 0.0,
-                      Channel{_Outbound}(Inf))
+                      Channel{_OutboundMsg{HTTPConn{Connection}}}(Inf))
 end
 
 # AbstractIO implementation
@@ -277,7 +282,7 @@ io_route(io::UringIO, method::UInt8, path::AbstractString, captures) =
 """Async handlers run away from this thread; their responses and stream chunks
 are posted to `io.replies` and delivered from `_worker_tick!`
 (generation-checked, so messages for a recycled connection are dropped)."""
-function io_dispatch_async(io::UringIO, st::HTTPConn, req::Request)::Bool
+function io_dispatch_async(io::UringIO, st::HTTPConn{Connection}, req::Request)::Bool
     if isasync(io.server.executor)
         gen = st.gen
         is_head = st.stream_head

@@ -2,11 +2,13 @@
 # All tasks are `@async` (single-threaded), so the handle tables are plain
 # Dicts without locks.
 
+const _SocketsConn = HTTPConn{Sockets.TCPSocket}
+
 mutable struct SocketsEntry
     sock     :: Sockets.TCPSocket
     wrote    :: Int          # bytes of the last response written synchronously
     released :: Bool
-    reply    :: Channel{_Outbound}  # async replies/chunks; closed to wake the task
+    reply    :: Channel{_OutboundMsg{_SocketsConn}}  # async replies/chunks; closed to wake the task
     wbuf     :: Vector{UInt8}       # per-connection response scratch
 end
 
@@ -116,7 +118,7 @@ io_route(io::SocketsIO, method::UInt8, path::AbstractString, captures) =
 
 """Async handlers reply from another thread through the connection's channel;
 only this connection task touches `st`, so no state is shared."""
-function io_dispatch_async(io::SocketsIO, st::HTTPConn, req::Request)::Bool
+function io_dispatch_async(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket}, req::Request)::Bool
     if isasync(io.server.executor)
         entry = io.entries[objectid(st.handle)]
         gen = st.gen
@@ -140,7 +142,7 @@ function io_dispatch_async(io::SocketsIO, st::HTTPConn, req::Request)::Bool
 end
 
 """Handle one worker→loop message for a connection under this task's control."""
-function _sockets_deliver(io::SocketsIO, st::HTTPConn, msg::_Outbound)
+function _sockets_deliver(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket}, msg::_Outbound)
     st.gen == msg.gen || (_close_ack(msg); return)
     if msg isa _Reply
         http_deliver_response(io, st, msg.payload)
@@ -154,7 +156,8 @@ function _sockets_deliver(io::SocketsIO, st::HTTPConn, msg::_Outbound)
     return
 end
 
-function _sockets_connection(io::SocketsIO, st::HTTPConn, entry::SocketsEntry)
+function _sockets_connection(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket},
+                             entry::SocketsEntry)
     id = objectid(st.handle)
     try
         while !st.retired && io.server.runtime.running[]
@@ -230,7 +233,8 @@ function _sockets_accept_loop(io::SocketsIO)
         st.inflight = :read
 
         id = objectid(sock)
-        entry = SocketsEntry(sock, 0, false, Channel{_Outbound}(1), UInt8[])
+        entry = SocketsEntry(sock, 0, false,
+                             Channel{_OutboundMsg{_SocketsConn}}(1), UInt8[])
         io.states[id] = st
         io.entries[id] = entry
         @async _sockets_connection(io, st, entry)

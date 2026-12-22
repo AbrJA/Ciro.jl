@@ -14,8 +14,15 @@ Workers are ordinary Julia tasks, so run the server with more threads than
 capacity for handlers. `shed_count`/`pending_count` expose the executor's
 counters for metrics and tests.
 """
+struct AsyncJob
+    handler :: Any
+    ctx     :: RequestContext
+    catcher :: Any
+    reply   :: Any
+end
+
 mutable struct AsyncExecutor <: AbstractExecutor
-    jobs        :: Channel{Tuple{Any,RequestContext,Any,Any}}
+    jobs        :: Channel{AsyncJob}
     running     :: Threads.Atomic{Bool}
     pending     :: Threads.Atomic{Int}
     max_pending :: Int
@@ -24,7 +31,7 @@ mutable struct AsyncExecutor <: AbstractExecutor
     workers     :: Vector{Task}
 end
 
-_jobs_channel() = Channel{Tuple{Any,RequestContext,Any,Any}}(Inf)
+_jobs_channel() = Channel{AsyncJob}(Inf)
 
 function AsyncExecutor(; worker_threads::Int=2, max_pending::Int=256)
     worker_threads > 0 || throw(ArgumentError("worker_threads must be positive"))
@@ -65,7 +72,7 @@ function stop_executor!(ex::AsyncExecutor)
         catch
             break
         end
-        _, _, _, reply = job
+        reply = job.reply
         Threads.atomic_sub!(ex.pending, 1)
         Threads.atomic_add!(ex.shed, 1)
         try
@@ -84,7 +91,10 @@ function _async_worker(ex::AsyncExecutor, jobs::Channel)
         catch
             break
         end
-        handler, ctx, catcher, reply = job
+        handler = job.handler
+        ctx = job.ctx
+        catcher = job.catcher
+        reply = job.reply
         response = try
             # Workers live across many `start!`/`stop!` cycles, so run user
             # code in the latest world instead of the one captured at spawn.
@@ -123,7 +133,7 @@ function _submit_async!(ex::AsyncExecutor, catcher, handler, ctx::RequestContext
         return false
     end
     try
-        put!(ex.jobs, (handler, ctx, catcher, reply))
+        put!(ex.jobs, AsyncJob(handler, ctx, catcher, reply))
     catch err
         err isa InvalidStateException || rethrow()
         Threads.atomic_sub!(ex.pending, 1)

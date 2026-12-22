@@ -62,9 +62,9 @@ the response. `print`/`println`/`write` work as on any `IO`.
 Writing after the peer disconnected (or during shutdown) throws
 [`StreamClosedError`](@ref), which unwinds the body and ends the stream.
 """
-mutable struct StreamWriter <: IO
-    send   :: Function   # (Vector{UInt8}) -> Bool
-    finish :: Function   # () -> Nothing
+mutable struct StreamWriter{S,F} <: IO
+    send   :: S          # (Vector{UInt8}) -> Bool
+    finish :: F          # () -> Nothing
     state  :: Symbol     # :open | :closed
 end
 
@@ -117,23 +117,84 @@ writes one Server-Sent Event; `data` may contain newlines, each becoming its own
 `data:` line.
 """
 struct SSESender{W}
-    io :: W
+    io  :: W
+    buf :: Vector{UInt8}
+end
+
+SSESender(io::W) where {W} = SSESender{W}(io, Vector{UInt8}(undef, 0))
+
+@inline function _sse_append!(buf::Vector{UInt8}, s::AbstractString)
+    n = ncodeunits(s)
+    n == 0 && return buf
+    old = length(buf)
+    resize!(buf, old + n)
+    @inbounds for i in 1:n
+        buf[old + i] = codeunit(s, i)
+    end
+    return buf
+end
+
+@inline function _sse_append_range!(buf::Vector{UInt8}, s::AbstractString,
+                                    first_byte::Int, last_byte::Int)
+    n = last_byte - first_byte + 1
+    n <= 0 && return buf
+    old = length(buf)
+    resize!(buf, old + n)
+    @inbounds for i in 0:(n - 1)
+        buf[old + 1 + i] = codeunit(s, first_byte + i)
+    end
+    return buf
+end
+
+@inline function _sse_append_int!(buf::Vector{UInt8}, x::Integer)
+    if x < 0
+        push!(buf, UInt8('-'))
+        return _sse_append_int!(buf, -x)
+    end
+    x == 0 && (push!(buf, UInt8('0')); return buf)
+    start = length(buf) + 1
+    v = x
+    while v > 0
+        push!(buf, UInt8('0') + UInt8(v % 10))
+        v = div(v, 10)
+    end
+    reverse!(buf, start, length(buf))
+    return buf
 end
 
 function (s::SSESender)(data::AbstractString;
                         event::Union{Nothing,AbstractString}=nothing,
                         id::Union{Nothing,AbstractString}=nothing,
                         retry::Union{Nothing,Integer}=nothing)
-    buf = IOBuffer()
-    id === nothing    || print(buf, "id: ", id, "\n")
-    event === nothing || print(buf, "event: ", event, "\n")
-    retry === nothing || print(buf, "retry: ", retry, "\n")
-    for line in split(data, '\n')
-        line = endswith(line, '\r') ? line[1:prevind(line, lastindex(line))] : line
-        print(buf, "data: ", line, "\n")
+    buf = s.buf
+    empty!(buf)
+    id === nothing    || (_sse_append!(buf, "id: "); _sse_append!(buf, id); _sse_append!(buf, "\n"))
+    event === nothing || (_sse_append!(buf, "event: "); _sse_append!(buf, event); _sse_append!(buf, "\n"))
+    retry === nothing || (_sse_append!(buf, "retry: "); _sse_append_int!(buf, retry); _sse_append!(buf, "\n"))
+
+    n = ncodeunits(data)
+    if n == 0
+        _sse_append!(buf, "data: \n")
+    else
+        i = 1
+        while true
+            j = i
+            while j <= n && @inbounds(codeunit(data, j)) != UInt8('\n')
+                j += 1
+            end
+            line_end = j - 1
+            if line_end >= i && @inbounds(codeunit(data, line_end)) == UInt8('\r')
+                line_end -= 1
+            end
+            _sse_append!(buf, "data: ")
+            line_end >= i && _sse_append_range!(buf, data, i, line_end)
+            _sse_append!(buf, "\n")
+            j > n && break
+            i = j + 1
+        end
     end
-    print(buf, "\n")
-    write(s.io, take!(buf))
+    _sse_append!(buf, "\n")
+    write(s.io, buf)
     return nothing
 end
 
@@ -176,7 +237,12 @@ Write an SSE comment line (`: text`) — useful as a keepalive so proxies and
 clients see traffic while no events are flowing.
 """
 function sse_comment(s::SSESender, text::AbstractString)
-    write(s.io, ": " * text * "\n\n")
+    buf = s.buf
+    empty!(buf)
+    _sse_append!(buf, ": ")
+    _sse_append!(buf, text)
+    _sse_append!(buf, "\n\n")
+    write(s.io, buf)
     return nothing
 end
 

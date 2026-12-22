@@ -40,11 +40,12 @@ using Ciro.Runtime: Application, dispatch
         strm = sse() do send
             send("one"; event="tick", id="1")
             send("two\nlines"; retry=1000)
+            send("")
         end
         w = Ciro.StreamWriter(b -> (write(io, b); true), () -> nothing, :open)
         strm.body(w)
         out = String(take!(io))
-        @test out == "id: 1\nevent: tick\ndata: one\n\nretry: 1000\ndata: two\ndata: lines\n\n"
+        @test out == "id: 1\nevent: tick\ndata: one\n\nretry: 1000\ndata: two\ndata: lines\n\ndata: \n\n"
 
         # Keepalive comments are written raw, not framed as data.
         io2 = IOBuffer()
@@ -54,12 +55,20 @@ using Ciro.Runtime: Application, dispatch
         w2 = Ciro.StreamWriter(b -> (write(io2, b); true), () -> nothing, :open)
         strm2.body(w2)
         @test String(take!(io2)) == ": keepalive\n\n"
+
+        # The reusable sender buffer avoids per-event IOBuffer/String/split allocs.
+        io3 = IOBuffer()
+        sender = Ciro.SSESender(io3)
+        emit() = sender("tick"; event="tick", id="1", retry=1000)
+        emit(); emit()
+        @test (@allocated emit()) <= 128
     end
 
     @testset "StreamWriter contract" begin
         sent = Vector{UInt8}[]
         closed = Ref(false)
         w = Ciro.StreamWriter(b -> (push!(sent, b); true), () -> (closed[] = true), :open)
+        @test isconcretetype(typeof(w))
         println(w, "hello")
         @test !closed[]
         @test String(reduce(vcat, sent)) == "hello\n"
@@ -85,7 +94,7 @@ using Ciro.Runtime: Application, dispatch
 
     @testset "worker/loop stream protocol" begin
         st = Ciro.HTTP.HTTPConn(nothing)
-        outbound = Channel{Ciro.Core._Outbound}(Inf)
+        outbound = Channel{Ciro.Core._OutboundMsg{typeof(st)}}(Inf)
         strm = stream() do w
             write(w, "a")
             write(w, "b")
