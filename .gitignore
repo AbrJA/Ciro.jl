@@ -3,6 +3,7 @@ Manifest.toml
 *.jl.cov
 *.jl.*.cov
 *.jl.mem
+*.jl.*.mem
 
 # Native build artifacts (built by `make -C lib`)
 lib/*.so
