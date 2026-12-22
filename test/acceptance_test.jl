@@ -329,6 +329,12 @@ end
                 r = roundtrip(port, "GET http://example.com/hello?x=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
                 @test startswith(r, "HTTP/1.1 200")
                 @test occursin("hello", r)
+                @test startswith(roundtrip(port,
+                    "GET http://example.com/hello HTTP/1.1\r\nHost: other\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 400")
+                @test startswith(roundtrip(port,
+                    "GET http://example.com/hello HTTP/1.1\r\nHost: EXAMPLE.COM\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 200")
 
                 # fragments are not allowed in request-target
                 @test startswith(roundtrip(port, "GET /hello#frag HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
@@ -356,6 +362,10 @@ end
                     "HTTP/1.1 400")
                 @test startswith(roundtrip(port,
                     "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 400")
+                @test startswith(roundtrip(port,
+                    "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n" *
+                    "Transfer-Encoding: gzip\r\nConnection: close\r\n\r\n0\r\n\r\n"),
                     "HTTP/1.1 400")
 
                 # no-content statuses and HEAD (RFC 9110 §6.4.1, §8.6, §9.3.2)
@@ -597,6 +607,10 @@ end
                         finally
                             _close(c)
                         end
+                        @test startswith(roundtrip(limited_port,
+                            "GET / HTTP/1.1\r\nHost: x\r\nX-Big: " * "a"^2000 *
+                            "\r\n\r\n"; timeout=5.0),
+                            "HTTP/1.1 431")
                     end
 
                     @testset "413 body limit" begin

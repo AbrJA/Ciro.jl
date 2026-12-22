@@ -354,13 +354,17 @@ function _process(io::AbstractIO, st::HTTPConn)
             return :done
         end
         st.header_len = head_length(st.hbuf)
+        if st.header_len > io_config(io).max_header_bytes
+            _respond_and_close(io, st, fail(431, "Request Header Fields Too Large"))
+            return :done
+        end
         # Method/version drive framing decisions made before dispatch
         # (per-route limits, Expect, HEAD body suppression).
         st.http11 = UInt8(minor_version(st.hbuf)) >= 1
         st.stream_head = Methods.from_string(request_method(st.hbuf, st.rbuf)) == Methods.HEAD
+        _telemetry_begin(io, st)
         _validate_request_head(io, st) || return :done
         st.route = _early_route(io, st)
-        _telemetry_begin(io, st)
         _prepare_body(io, st) || return :done
         st.phase = :body
     end
@@ -493,7 +497,13 @@ function _validate_request_head(io::AbstractIO, st::HTTPConn)::Bool
     end
     if Interface._absolute_path_start(target) != 0
         r = Interface._absolute_authority_range(target)
-        if isempty(r) || !_valid_host_value(SubString(target, first(r), last(r)))
+        authority = SubString(target, first(r), last(r))
+        if isempty(r) || !_valid_host_value(authority)
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        end
+        if host_val !== nothing &&
+           !hdr_key_eq_ci(host_val::AbstractString, String(authority))
             _respond_and_close(io, st, fail(400, "Bad Request"))
             return false
         end
@@ -567,7 +577,15 @@ function _prepare_body(io::AbstractIO, st::HTTPConn)
         end
     end
 
-    te = PicoHTTPParser.header(st.hbuf, st.rbuf, "transfer-encoding")
+    te = nothing
+    for i in 1:length(st.hbuf)
+        hdr_key_eq_ci(header_name(st.hbuf, i, st.rbuf), "transfer-encoding") || continue
+        if te !== nothing
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        end
+        te = header_value(st.hbuf, i, st.rbuf)
+    end
     cl = try
         content_length(st.hbuf, st.rbuf)
     catch err
@@ -795,18 +813,16 @@ end
 @inline function wants_close(req::Request)::Bool
     http11_or_newer = req.minor_version >= 1
 
-    conn_val = nothing
+    found = false
+    keep_alive = false
     for (k, v) in req.headers
-        ncodeunits(k) != 10 && continue
         hdr_key_eq_ci(k, "connection") || continue
-        conn_val = v
-        break
+        found = true
+        contains_token_ci(v, "close") && return true
+        contains_token_ci(v, "keep-alive") && (keep_alive = true)
     end
-
-    conn_val === nothing && return !http11_or_newer
-    contains_token_ci(conn_val, "close") && return true
-    !http11_or_newer && !contains_token_ci(conn_val, "keep-alive") && return true
-    return false
+    found || return !http11_or_newer
+    return !http11_or_newer && !keep_alive
 end
 
 """ASCII token match for comma-separated header values (no allocations)."""

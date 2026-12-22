@@ -164,6 +164,9 @@ mutable struct UringIO{S <: Server} <: AbstractIO
     last_sweep:: Float64
     stop_time :: Float64
     replies   :: Channel{_OutboundMsg{HTTPConn{Connection}}}
+    accept_conn :: Union{Nothing, Connection}
+    accept_armed :: Bool
+    accept_backoff_until :: Float64
 end
 
 function UringIO(server::S, engine::Engine) where {S <: Server}
@@ -174,7 +177,8 @@ function UringIO(server::S, engine::Engine) where {S <: Server}
                       Dict{Ptr{Cvoid}, HTTPConn{Connection}}(),
                       Dict{Ptr{Cvoid}, ConnEntry}(),
                       HTTPConn{Connection}[], 0.0, 0.0,
-                      Channel{_OutboundMsg{HTTPConn{Connection}}}(Inf))
+                      Channel{_OutboundMsg{HTTPConn{Connection}}}(Inf),
+                      nothing, false, 0.0)
 end
 
 # AbstractIO implementation
@@ -339,8 +343,10 @@ function _start_uring_workers(server::Server, queue_depth::Int, nworkers::Int)
         log!(server.logger, Info, "[Thread $tid] io_uring engine ready")
         io = UringIO(server, engine)
         accept_conn = create_connection()
+        io.accept_conn = accept_conn
         status = queue_multishot_accept!(engine, accept_conn)
         status != 0 && error("[Thread $tid] failed to arm multishot accept")
+        io.accept_armed = true
 
         handler = event -> _handle_event(io, event, accept_conn)
         tick = () -> _worker_tick!(io)
@@ -359,8 +365,16 @@ end
     res = event.result
 
     if conn == accept_conn
-        res < 0 && return
+        if res < 0
+            io.accept_armed = false
+            io.accept_backoff_until = time() + 0.05
+            return
+        end
         _on_accept(io, Cint(res))
+        if (event.flags & _CQE_F_MORE) == 0
+            io.accept_armed = false
+            io.accept_backoff_until = time()
+        end
         return
     end
 
@@ -388,6 +402,20 @@ end
 end
 
 const _MSG_NOSIGNAL = Cint(0x4000)   # Linux
+const _CQE_F_MORE = UInt32(2)        # IORING_CQE_F_MORE
+
+function _rearm_accept!(io::UringIO)
+    if !io.accept_armed && io.accept_conn !== nothing &&
+       io.server.runtime.running[] && time() >= io.accept_backoff_until
+        conn = io.accept_conn::Connection
+        if queue_multishot_accept!(io.engine, conn) == 0
+            io.accept_armed = true
+        else
+            io.accept_backoff_until = time() + 0.05
+        end
+    end
+    return
+end
 
 """Answer an over-limit connection with 503 + Retry-After, then close it."""
 function _shed_connection(io::UringIO, client_fd::Cint)
@@ -428,6 +456,7 @@ end
 
 """Reply delivery, connection draining and deadline sweep, once per tick."""
 function _worker_tick!(io::UringIO)
+    _rearm_accept!(io)
     _drain_replies!(io)
     if !io.server.runtime.running[]
         io.stop_time == 0.0 && (io.stop_time = time())

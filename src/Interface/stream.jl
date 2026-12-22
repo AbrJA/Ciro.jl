@@ -15,7 +15,15 @@ struct Stream{F}
     status  :: Int
     headers :: Vector{Pair{String,String}}
     body    :: F
+
+    function Stream{F}(status::Int, headers::Vector{Pair{String,String}}, body) where {F}
+        _validate_headers(headers)
+        return new{F}(status, headers, body)
+    end
 end
+
+Stream(status::Int, headers::Vector{Pair{String,String}}, body::F) where {F} =
+    Stream{F}(status, headers, body)
 
 function Stream(body::F; status::Int=200,
                 headers::AbstractVector{<:Pair}=Pair{String,String}[]) where {F}

@@ -51,6 +51,14 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         output = String(copy(buf[1:n]))
         @test count("Content-Length", output) == 1
 
+        # Content-Length must be digits and match the body for normal responses.
+        @test_throws ArgumentError Response(200, ("Content-Length" => "abc",), "hi")
+        @test_throws ArgumentError Response(200, ("Content-Length" => "-1",), "hi")
+        resp = Response(200, ("Content-Length" => "5",), "hi")
+        @test_throws ArgumentError Ciro.Core.serialize_response!(buf, resp)
+        resp = Response(205, ("Content-Length" => "5",), "ignored")
+        @test_throws ArgumentError Ciro.Core.serialize_response!(buf, resp)
+
         # Buffer auto-resize for large response
         big_body = repeat("x", 100_000)
         resp = text(big_body)
@@ -481,6 +489,13 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         end
         @test Ciro.Core._resolve_listen_addr("127.0.0.1") == Sockets.IPv4("127.0.0.1")
         @test Ciro.Core._resolve_listen_addr("localhost") isa Sockets.IPAddr
+
+        server = Server(; router, port=19991, backend=:sockets)
+        @test_throws ArgumentError start!(server; nworkers=-1)
+        @test_throws ArgumentError start!(server; queue_depth=0)
+        server.runtime.running[] = true
+        @test_throws ArgumentError start!(server)
+        server.runtime.running[] = false
     end
 
     @testset "Host validation" begin
@@ -492,6 +507,13 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
                     "host:abc", ":80", "a\nb")
             @test !Ciro.HTTP._valid_host_value(bad)
         end
+
+        req = Request("GET", "/"; headers=[
+            "Connection" => "keep-alive", "Connection" => "close"])
+        @test Ciro.HTTP.wants_close(req)
+        req2 = Request("GET", "/"; headers=[
+            "Connection" => "keep-alive", "Connection" => "upgrade"])
+        @test !Ciro.HTTP.wants_close(req2)
     end
 
     @testset "Transfer-Encoding classification" begin

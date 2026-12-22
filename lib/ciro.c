@@ -193,7 +193,7 @@ int submit_pending(struct engine_state* state) {
 }
 
 // Wait for completion — no signal mask overhead (EINTR is handled by retry)
-conn_t* wait_completion(struct engine_state* state, int* res, int timeout_ms) {
+conn_t* wait_completion(struct engine_state* state, int* res, unsigned int* flags, int timeout_ms) {
     struct io_uring_cqe *cqe;
     struct __kernel_timespec ts = {
         .tv_sec = timeout_ms / 1000,
@@ -211,6 +211,7 @@ conn_t* wait_completion(struct engine_state* state, int* res, int timeout_ms) {
 
     conn_t* conn = (conn_t*)io_uring_cqe_get_data(cqe);
     *res = cqe->res;
+    *flags = cqe->flags;
     io_uring_cqe_seen(&state->ring, cqe);
     return conn;
 }
@@ -275,13 +276,14 @@ int queue_multishot_accept(struct engine_state* state, conn_t* conn) {
 }
 
 // Non-blocking check for completions
-conn_t* poll_completion(struct engine_state* state, int* res) {
+conn_t* poll_completion(struct engine_state* state, int* res, unsigned int* flags) {
     struct io_uring_cqe *cqe;
     int ret = io_uring_peek_cqe(&state->ring, &cqe);
     if (ret < 0) return NULL;
 
     conn_t* conn = (conn_t*)io_uring_cqe_get_data(cqe);
     *res = cqe->res;
+    *flags = cqe->flags;
 
     io_uring_cqe_seen(&state->ring, cqe);
     return conn;

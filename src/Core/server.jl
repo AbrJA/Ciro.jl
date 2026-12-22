@@ -147,6 +147,9 @@ the portable Sockets backend is used otherwise.
     [`stop!`](@ref) from another task.
 """
 function start!(server::Server; queue_depth::Int=4096, nworkers::Int=0)
+    server.runtime.running[] && throw(ArgumentError("server is already running"))
+    queue_depth > 0 || throw(ArgumentError("queue_depth must be positive"))
+    nworkers >= 0 || throw(ArgumentError("nworkers must be non-negative"))
     backend = _resolve_backend(server.config.backend)
     freeze!(server.router)
     server.runtime.running[] = true

@@ -309,6 +309,22 @@ using PicoHTTPParser
 
         @test not_found(route(r, Methods.GET, "/items/short"))
         @test not_found(route(r, Methods.GET, "/items/too-long-string-that-is-not-a-valid-uuid"))
+        @test not_found(route(r, Methods.GET, "/items/" * "x"^36))
+        @test not_found(route(r, Methods.GET, "/items/550e8400xe29b-41d4-a716-446655440000"))
+    end
+
+    @testset "Typed parameters - Float64" begin
+        r = Trie()
+        get!(r, "/score/:n::Float64", ctx -> text("n=$(param(ctx, Float64, :n))"))
+
+        @test matched(route(r, Methods.GET, "/score/3.14"))
+        @test matched(route(r, Methods.GET, "/score/-0.5"))
+        @test matched(route(r, Methods.GET, "/score/1e3"))
+        @test matched(route(r, Methods.GET, "/score/.5"))
+        @test not_found(route(r, Methods.GET, "/score/."))
+        @test not_found(route(r, Methods.GET, "/score/-"))
+        @test not_found(route(r, Methods.GET, "/score/1e"))
+        @test not_found(route(r, Methods.GET, "/score/abc"))
     end
 
     @testset "Nested route groups" begin

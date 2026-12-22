@@ -60,6 +60,11 @@ function _request_contract_tests()
         @test String(copied.request.body) == "hi"
         @test copied.params !== context.params
         @test header(copied.request, "Host") == "h"
+
+        collected = collect(request.headers)
+        @test collected isa Vector{Pair{String,String}}
+        @test ("Host" => "h") in collected
+        @test all(p -> p.first isa String && p.second isa String, collected)
     end
 
     @testset "RequestContext contract" begin

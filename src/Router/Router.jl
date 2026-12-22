@@ -29,7 +29,7 @@ end
     spec.type === :String && return true
     spec.type === :Int && return _is_integer(value)
     spec.type === :Float64 && return _is_number(value)
-    spec.type === :UUID && return ncodeunits(value) == 36
+    spec.type === :UUID && return _is_uuid(value)
     return true
 end
 
@@ -45,16 +45,60 @@ end
 end
 
 @inline function _is_number(s::AbstractString)::Bool
-    isempty(s) && return false
-    dot_seen = false
-    start = @inbounds(codeunit(s, 1)) == UInt8('-') ? 2 : 1
-    start > ncodeunits(s) && return false
-    for i in start:ncodeunits(s)
+    n = ncodeunits(s)
+    n == 0 && return false
+    i = 1
+    if @inbounds(codeunit(s, i)) == UInt8('-')
+        i += 1
+        i > n && return false
+    end
+    digits = 0
+    while i <= n
         b = @inbounds codeunit(s, i)
-        if b == UInt8('.')
-            dot_seen && return false
-            dot_seen = true
-        elseif b < UInt8('0') || b > UInt8('9')
+        (UInt8('0') <= b <= UInt8('9')) || break
+        digits += 1
+        i += 1
+    end
+    if i <= n && @inbounds(codeunit(s, i)) == UInt8('.')
+        i += 1
+        while i <= n
+            b = @inbounds codeunit(s, i)
+            (UInt8('0') <= b <= UInt8('9')) || break
+            digits += 1
+            i += 1
+        end
+    end
+    digits > 0 || return false
+    if i <= n
+        b = @inbounds codeunit(s, i)
+        if b == UInt8('e') || b == UInt8('E')
+            i += 1
+            if i <= n
+                b = @inbounds codeunit(s, i)
+                (b == UInt8('+') || b == UInt8('-')) && (i += 1)
+            end
+            expdigits = 0
+            while i <= n
+                b = @inbounds codeunit(s, i)
+                (UInt8('0') <= b <= UInt8('9')) || break
+                expdigits += 1
+                i += 1
+            end
+            expdigits > 0 || return false
+        end
+    end
+    return i > n
+end
+
+@inline function _is_uuid(s::AbstractString)::Bool
+    ncodeunits(s) == 36 || return false
+    @inbounds for i in 1:36
+        b = codeunit(s, i)
+        if i == 9 || i == 14 || i == 19 || i == 24
+            b == UInt8('-') || return false
+        elseif !((UInt8('0') <= b <= UInt8('9')) ||
+                 (UInt8('a') <= b <= UInt8('f')) ||
+                 (UInt8('A') <= b <= UInt8('F')))
             return false
         end
     end

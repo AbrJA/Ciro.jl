@@ -62,6 +62,21 @@ end
     return true
 end
 
+@inline function _parse_content_length_value(v::AbstractString)::Int
+    n = ncodeunits(v)
+    n == 0 && throw(ArgumentError("invalid Content-Length value: $(repr(v))"))
+    x = 0
+    @inbounds for i in 1:n
+        d = Int(codeunit(v, i)) - Int(UInt8('0'))
+        (0 <= d <= 9) ||
+            throw(ArgumentError("invalid Content-Length value: $(repr(v))"))
+        x > (typemax(Int) - d) ÷ 10 &&
+            throw(ArgumentError("Content-Length value out of range: $(repr(v))"))
+        x = x * 10 + d
+    end
+    return x
+end
+
 function _validate_headers(headers)
     cl_seen = false
     for (k, v) in headers
@@ -71,6 +86,7 @@ function _validate_headers(headers)
             throw(ArgumentError("invalid HTTP header value for '$k': CR/LF/NUL are not allowed"))
         if _hdr_key_eq(k, "Content-Length")
             cl_seen && throw(ArgumentError("multiple Content-Length headers are not allowed"))
+            _parse_content_length_value(v)
             cl_seen = true
         elseif _hdr_key_eq(k, "Transfer-Encoding")
             throw(ArgumentError("Transfer-Encoding is not allowed in a Response; use stream() for chunked bodies"))

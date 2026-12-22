@@ -49,7 +49,8 @@ function io_write(io::SocketsIO, st::HTTPConn, buf::Vector{UInt8}, len::Int)::In
     entry = get(io.entries, objectid(st.handle), nothing)
     entry === nothing && return -1
     try
-        write(entry.sock, view(buf, 1:len))
+        written = write(entry.sock, view(buf, 1:len))
+        written == len || return -1
         flush(entry.sock)
     catch
         return -1
@@ -193,7 +194,11 @@ function _sockets_connection(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket},
                 http_on_write(io, st, n)
             end
         end
-    catch
+    catch err
+        if io.server.runtime.running[]
+            log!(io.server.logger, Warn,
+                 "sockets connection error: $(sprint(showerror, err))")
+        end
     finally
         if !entry.released && haskey(io.states, id)
             entry.released = true

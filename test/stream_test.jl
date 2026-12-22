@@ -24,6 +24,14 @@ using Ciro.Runtime: Application, dispatch
         end
         @test ("Content-Type" => "text/event-stream") in e.headers
         @test ("Cache-Control" => "no-cache") in e.headers
+
+        @test_throws ArgumentError Stream(() -> nothing; headers=["X" => "a\r\nB: b"])
+        @test_throws ArgumentError Stream(() -> nothing; headers=["Content-Length" => "1",
+                                                                   "Content-Length" => "2"])
+        @test_throws ArgumentError Stream(() -> nothing; headers=["Transfer-Encoding" => "chunked"])
+        buf = Vector{UInt8}(undef, 128)
+        @test_throws ArgumentError Ciro.HTTP.serialize_head!(
+            buf, 200, ["X" => "a\r\nB: b"], false, false)
     end
 
     @testset "sync executor rejects Stream" begin

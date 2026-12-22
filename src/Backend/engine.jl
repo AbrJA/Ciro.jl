@@ -76,11 +76,12 @@ Returns `nothing` on timeout (no event ready).
 """
 @inline function wait_completion(engine::Engine; timeout_ms::Integer=10)::Union{CompletionEvent, Nothing}
     res = Ref{Cint}(0)
+    flags = Ref{Cuint}(0)
     conn_ptr = ccall((:wait_completion, _LIB), Ptr{Cvoid},
-        (Ptr{Cvoid}, Ref{Cint}, Cint), engine.ptr, res, Cint(timeout_ms))
+        (Ptr{Cvoid}, Ref{Cint}, Ref{Cuint}, Cint), engine.ptr, res, flags, Cint(timeout_ms))
     conn_ptr == C_NULL && return nothing
     op = ccall((:get_conn_op_type, _LIB), Cint, (Ptr{Cvoid},), conn_ptr)
-    return CompletionEvent(conn_ptr, res[], EventType(op))
+    return CompletionEvent(conn_ptr, res[], EventType(op), UInt32(flags[]))
 end
 
 """
@@ -90,11 +91,12 @@ Non-blocking peek at the next completion. Returns `nothing` if none ready.
 """
 @inline function poll_completion(engine::Engine)::Union{CompletionEvent, Nothing}
     res = Ref{Cint}(0)
+    flags = Ref{Cuint}(0)
     conn_ptr = ccall((:poll_completion, _LIB), Ptr{Cvoid},
-        (Ptr{Cvoid}, Ref{Cint}), engine.ptr, res)
+        (Ptr{Cvoid}, Ref{Cint}, Ref{Cuint}), engine.ptr, res, flags)
     conn_ptr == C_NULL && return nothing
     op = ccall((:get_conn_op_type, _LIB), Cint, (Ptr{Cvoid},), conn_ptr)
-    return CompletionEvent(conn_ptr, res[], EventType(op))
+    return CompletionEvent(conn_ptr, res[], EventType(op), UInt32(flags[]))
 end
 
 """

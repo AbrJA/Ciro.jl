@@ -55,6 +55,16 @@ function serialize_response!(buf::Vector{UInt8}, response::Response;
     no_content = _status_has_no_content(code)
     forbid_cl = _status_forbids_content_length(code)
     body_len = no_content ? 0 : _body_length(body_data)
+    has_cl = hasheader(response, "Content-Length")
+    if has_cl && !head && !no_content
+        cl_len = _parse_content_length_value(header(response, "Content-Length"))
+        cl_len == body_len ||
+            throw(ArgumentError(
+                "Content-Length header ($cl_len) does not match body length ($body_len)"))
+    elseif has_cl && code == 205
+        _parse_content_length_value(header(response, "Content-Length")) == 0 ||
+            throw(ArgumentError("205 responses cannot carry a non-zero Content-Length"))
+    end
 
     headers_len = 0
     for (k, v) in response.headers
@@ -133,6 +143,7 @@ adding `Transfer-Encoding: chunked` when `chunked`. With `close=true` any user
 function serialize_head!(buf::Vector{UInt8}, code::Int,
                          headers::Vector{Pair{String,String}},
                          chunked::Bool, close::Bool)::Int
+    _validate_headers(headers)
     sl = status(code)
     sl_len = sizeof(sl)
     chunked = chunked && !_status_has_no_content(code)
