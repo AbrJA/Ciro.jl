@@ -271,6 +271,34 @@ post!(router, "/big", ctx -> text(body(ctx)); limits=RouteLimits(max_body_size=1
 post!(router, "/quick", ctx -> text(body(ctx)); limits=RouteLimits(body_timeout_ms=150))
 post!(router, "/tiny/:name", ctx -> text(body(ctx)); limits=RouteLimits(max_body_size=4))
 post!(router, "/tinyfile/*", ctx -> text("wild"); limits=RouteLimits(max_body_size=4))
+post!(router, "/form", ctx -> begin
+    pairs = try
+        parse_urlencoded(ctx)
+    catch
+        return fail(400, "bad form")
+    end
+    return text(join([string(k, "=", v) for (k, v) in pairs], ","))
+end)
+post!(router, "/upload", ctx -> begin
+    form = try
+        parse_multipart(ctx)
+    catch
+        return fail(400, "bad multipart")
+    end
+    files = multipart_parts(form, "file")
+    length(files) == 1 || return fail(400, "expected one file")
+    f = files[1]
+    f.filename === nothing && return fail(400, "missing filename")
+    return text(string(f.name, "|", f.filename, "|", f.content_type, "|", length(f.data)))
+end)
+post!(router, "/upload-small", ctx -> begin
+    form = try
+        parse_multipart(ctx; max_part_size=8)
+    catch
+        return fail(413, "part too large")
+    end
+    return text(string(join([length(p.data) for p in form.parts], ",")))
+end)
 start!(Server(; router, port=PORT EXTRA); nworkers=2)
 """
 
@@ -399,6 +427,100 @@ end
                 finally
                     _close(c)
                 end
+
+                # HTTP/1.0 keep-alive is signaled in the response.
+                c10 = TestClient(port)
+                try
+                    _send(c10, "GET /hello HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+                    r10 = read_response(c10)
+                    @test startswith(r10, "HTTP/1.1 200")
+                    @test occursin("Connection: keep-alive", r10)
+                    _send(c10, "GET /hello HTTP/1.0\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    @test startswith(read_response(c10), "HTTP/1.1 200")
+                finally
+                    _close(c10)
+                end
+            end
+
+            @testset "forms and multipart upload" begin
+                # application/x-www-form-urlencoded (decoded, duplicates preserved)
+                form_body = "a=1&b=hello+world&a=2"
+                r = roundtrip(port,
+                    "POST /form HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: application/x-www-form-urlencoded\r\n" *
+                    "Content-Length: $(ncodeunits(form_body))\r\nConnection: close\r\n\r\n" * form_body)
+                @test startswith(r, "HTTP/1.1 200")
+                @test endswith(r, "a=1,b=hello world,a=2")
+
+                # multipart/form-data with a single binary-safe file part
+                mpbody = "--B\r\n" *
+                         "Content-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n" *
+                         "Content-Type: application/octet-stream\r\n\r\n" *
+                         "he\0llo\r\n--B--\r\n"
+                r = roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(mpbody))\r\nConnection: close\r\n\r\n" * mpbody)
+                @test startswith(r, "HTTP/1.1 200")
+                @test endswith(r, "file|a.bin|application/octet-stream|6")
+
+                # same upload framed with chunked transfer-encoding
+                chunk = string(ncodeunits(mpbody), base=16) * "\r\n" * mpbody * "\r\n0\r\n\r\n"
+                r = roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n" * chunk)
+                @test startswith(r, "HTTP/1.1 200")
+                @test endswith(r, "file|a.bin|application/octet-stream|6")
+
+                # filename="" (unselected file input) has no file
+                empty_name = "--B\r\n" *
+                             "Content-Disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\n" *
+                             "\r\n--B--\r\n"
+                @test startswith(roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(empty_name))\r\nConnection: close\r\n\r\n" * empty_name),
+                    "HTTP/1.1 400")
+
+                # duplicate file parts are preserved by the parser and rejected
+                dup = "--B\r\n" *
+                      "Content-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n" *
+                      "x\r\n--B\r\n" *
+                      "Content-Disposition: form-data; name=\"file\"; filename=\"b\"\r\n\r\n" *
+                      "y\r\n--B--\r\n"
+                @test startswith(roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(dup))\r\nConnection: close\r\n\r\n" * dup),
+                    "HTTP/1.1 400")
+
+                # malformed multipart and missing boundary
+                bad = "--B\r\nnope"
+                @test startswith(roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(bad))\r\nConnection: close\r\n\r\n" * bad),
+                    "HTTP/1.1 400")
+                @test startswith(roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data\r\n" *
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 400")
+
+                # per-part size limit
+                small = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n12345\r\n--B--\r\n"
+                r = roundtrip(port,
+                    "POST /upload-small HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(small))\r\nConnection: close\r\n\r\n" * small)
+                @test startswith(r, "HTTP/1.1 200") && endswith(r, "5")
+                big = replace(small, "12345" => "123456789")
+                @test startswith(roundtrip(port,
+                    "POST /upload-small HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(big))\r\nConnection: close\r\n\r\n" * big),
+                    "HTTP/1.1 413")
             end
 
             @testset "complete POST in one segment" begin
@@ -496,6 +618,15 @@ end
             end
 
             @testset "Expect: 100-continue" begin
+                @test startswith(roundtrip(port,
+                    "POST /echo HTTP/1.1\r\nHost: x\r\nExpect: something-else\r\n" *
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 417")
+                @test startswith(roundtrip(port,
+                    "POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue, foo\r\n" *
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 417")
+
                 # Content-Length body: the client waits for the interim 100.
                 c = TestClient(port; timeout=10.0)
                 try
@@ -724,6 +855,22 @@ end
                     end
                 finally
                     _kill_server(limited)
+                end
+            end
+
+            @testset "max_headers limit" begin
+                mh_port = port + 14
+                mh = _start_server(mh_port; extra=", max_headers=4")
+                try
+                    _wait_ready(mh_port)
+                    @test startswith(roundtrip(mh_port,
+                        "GET /hello HTTP/1.1\r\nHost: x\r\nA: 1\r\nB: 2\r\nConnection: close\r\n\r\n"),
+                        "HTTP/1.1 200")
+                    @test startswith(roundtrip(mh_port,
+                        "GET /hello HTTP/1.1\r\nHost: x\r\nA: 1\r\nB: 2\r\nC: 3\r\nConnection: close\r\n\r\n"),
+                        "HTTP/1.1 400")
+                finally
+                    _kill_server(mh)
                 end
             end
 
@@ -984,6 +1131,34 @@ end
                             "HTTP/1.1 200")
                     finally
                         _kill_server(sp)
+                    end
+                end
+            end
+
+            @testset "stream timeout (both backends)" begin
+                for backend in (:uring, :sockets)
+                    st_port = port + (backend === :uring ? 15 : 16)
+                    stp = _start_server(st_port; threads=4,
+                        extra=", stream_timeout_ms=150, backend=:$backend, " *
+                              "executor=AsyncExecutor(worker_threads=1, max_pending=8)")
+                    try
+                        _wait_ready(st_port)
+                        c = TestClient(st_port; timeout=10.0)
+                        try
+                            t0 = time()
+                            _send(c, "GET /forever HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                            head = String(copy(_recv_until_headers(c)))
+                            @test startswith(head, "HTTP/1.1 200")
+                            while !isempty(_recv(c, 4096))
+                            end
+                            elapsed = time() - t0
+                            @test elapsed >= 0.05
+                            @test elapsed < 5.0
+                        finally
+                            _close(c)
+                        end
+                    finally
+                        _kill_server(stp)
                     end
                 end
             end

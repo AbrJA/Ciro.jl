@@ -168,6 +168,7 @@ const STATUS = let
     v[405] = "HTTP/1.1 405 Method Not Allowed\r\n"
     v[408] = "HTTP/1.1 408 Request Timeout\r\n"
     v[413] = "HTTP/1.1 413 Content Too Large\r\n"
+    v[417] = "HTTP/1.1 417 Expectation Failed\r\n"
     v[422] = "HTTP/1.1 422 Unprocessable Entity\r\n"
     v[429] = "HTTP/1.1 429 Too Many Requests\r\n"
     v[500] = "HTTP/1.1 500 Internal Server Error\r\n"

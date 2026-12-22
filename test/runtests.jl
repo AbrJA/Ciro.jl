@@ -3,6 +3,7 @@ using Ciro
 
 @testset "Ciro.jl" begin
     include("interfaces_test.jl")
+    include("request_helpers_test.jl")
     include("readme_test.jl")
     include("json_extension_test.jl")
     include("request_contract_test.jl")

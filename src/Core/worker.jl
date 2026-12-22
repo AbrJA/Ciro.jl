@@ -172,7 +172,8 @@ end
 function UringIO(server::S, engine::Engine) where {S <: Server}
     cfg = HTTPConfig(server.config.max_header_bytes, server.config.max_body_size,
                      server.config.header_timeout_ms, server.config.body_timeout_ms,
-                     server.config.idle_timeout_ms)
+                     server.config.idle_timeout_ms, server.config.max_headers,
+                     server.config.stream_timeout_ms)
     return UringIO{S}(server, engine, ConnectionPool(), BufferPool(), cfg,
                       Dict{Ptr{Cvoid}, HTTPConn{Connection}}(),
                       Dict{Ptr{Cvoid}, ConnEntry}(),
@@ -437,7 +438,7 @@ function _on_accept(io::UringIO, client_fd::Cint)
     end
 
     c = acquire!(io.conn_pool)
-    st = isempty(io.free) ? HTTPConn(c) : pop!(io.free)
+    st = isempty(io.free) ? HTTPConn(c; max_headers=io.cfg.max_headers) : pop!(io.free)
     st.handle = c
     http_reset!(st)
     st.deadline = time() + io.cfg.header_timeout_ms / 1000

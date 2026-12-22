@@ -14,9 +14,11 @@ struct ServerConfig
     backlog           :: Int
     max_body_size     :: Int
     max_header_bytes  :: Int
+    max_headers       :: Int
     header_timeout_ms :: Int
     body_timeout_ms   :: Int
     idle_timeout_ms   :: Int
+    stream_timeout_ms :: Int
     max_connections   :: Int
     shutdown_timeout  :: Float64
 end
@@ -28,9 +30,11 @@ function ServerConfig(;
     backlog::Int                = 8192,
     max_body_size::Int          = 1_048_576,
     max_header_bytes::Int       = 65_536,
+    max_headers::Int            = 64,
     header_timeout_ms::Int      = 5_000,
     body_timeout_ms::Int        = 30_000,
     idle_timeout_ms::Int        = 60_000,
+    stream_timeout_ms::Int      = 0,
     max_connections::Int        = 1024,
     shutdown_timeout::Float64   = 5.0,
 )
@@ -42,14 +46,16 @@ function ServerConfig(;
     backlog > 0 || throw(ArgumentError("backlog must be positive, got $backlog"))
     max_body_size >= 0 || throw(ArgumentError("max_body_size must be >= 0, got $max_body_size"))
     max_header_bytes > 0 || throw(ArgumentError("max_header_bytes must be positive, got $max_header_bytes"))
+    max_headers > 0 || throw(ArgumentError("max_headers must be positive, got $max_headers"))
     header_timeout_ms > 0 || throw(ArgumentError("header_timeout_ms must be positive, got $header_timeout_ms"))
     body_timeout_ms > 0 || throw(ArgumentError("body_timeout_ms must be positive, got $body_timeout_ms"))
     idle_timeout_ms > 0 || throw(ArgumentError("idle_timeout_ms must be positive, got $idle_timeout_ms"))
+    stream_timeout_ms >= 0 || throw(ArgumentError("stream_timeout_ms must be >= 0, got $stream_timeout_ms"))
     max_connections > 0 || throw(ArgumentError("max_connections must be positive, got $max_connections"))
     shutdown_timeout >= 0 || throw(ArgumentError("shutdown_timeout must be >= 0, got $shutdown_timeout"))
     return ServerConfig(backend, host_str, port, backlog, max_body_size, max_header_bytes,
-                        header_timeout_ms, body_timeout_ms, idle_timeout_ms,
-                        max_connections, shutdown_timeout)
+                        max_headers, header_timeout_ms, body_timeout_ms, idle_timeout_ms,
+                        stream_timeout_ms, max_connections, shutdown_timeout)
 end
 
 """Mutable per-process state: whether we are serving and how many connections
@@ -89,15 +95,17 @@ function Server(;
     backlog::Int                = 8192,
     max_body_size::Int          = 1_048_576,
     max_header_bytes::Int       = 65_536,
+    max_headers::Int            = 64,
     header_timeout_ms::Int      = 5_000,
     body_timeout_ms::Int        = 30_000,
     idle_timeout_ms::Int        = 60_000,
+    stream_timeout_ms::Int      = 0,
     max_connections::Int        = 1024,
     shutdown_timeout::Float64   = 5.0,
 )
     config = ServerConfig(; backend, host, port, backlog, max_body_size, max_header_bytes,
-                          header_timeout_ms, body_timeout_ms, idle_timeout_ms,
-                          max_connections, shutdown_timeout)
+                          max_headers, header_timeout_ms, body_timeout_ms, idle_timeout_ms,
+                          stream_timeout_ms, max_connections, shutdown_timeout)
     return Server(router, logger, catcher, executor, telemetry, config, ServerRuntime())
 end
 

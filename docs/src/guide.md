@@ -15,9 +15,11 @@ server = Server(;
     backlog           = 8192,
     max_body_size     = 1_048_576,    # bytes
     max_header_bytes  = 65_536,
+    max_headers       = 64,
     header_timeout_ms = 5_000,
     body_timeout_ms   = 30_000,
     idle_timeout_ms   = 60_000,
+    stream_timeout_ms = 0,            # max stream duration; 0 disables
     max_connections   = 1024,
     shutdown_timeout  = 5.0,          # seconds
 )
@@ -80,9 +82,13 @@ get!(router, "/echo/:id::Int", ctx -> begin
     p  = path(ctx)
     q  = query(ctx)
     qp = query_params(ctx)
+    pairs = query_pairs(ctx)       # decoded, duplicates preserved
     ct = header(ctx, "Content-Type")
     data  = body(ctx)
     bytes = raw_body(ctx)
+    form  = parse_multipart(ctx)   # MultipartForm; parts have name/filename/data
+    fields = parse_urlencoded(ctx)
+    cookie(ctx, "session", "guest")
     json("{\"id\":$(param(ctx, Int, :id))}")
 end)
 
@@ -91,7 +97,16 @@ html("<h1>Hi</h1>")
 json("""{"ok":true}""")
 redirect("/login")
 fail(404, "Not Found")
+with_cookie(text("ok"), "session", "abc"; http_only=true, same_site="Lax")
+headers(text("Hello"))             # owned Vector{Pair{String,String}}
 ```
+
+`percent_decode(s; plus=false)` decodes `%HH` escapes;
+`parse_content_type(value)` returns `(media_type, params)` with quoted values
+unquoted. `parse_multipart` validates the boundary, preserves part order and
+duplicate names, keeps binary part bodies exact, maps `filename=""` to
+`nothing`, and rejects malformed framing with `ArgumentError`. `query_params`
+returns a `Dict` (last duplicate wins) built from `query_pairs`.
 
 ### JSON
 

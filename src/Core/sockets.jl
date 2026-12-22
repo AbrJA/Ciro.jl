@@ -25,7 +25,8 @@ end
 function SocketsIO(server::S, listener::Sockets.TCPServer) where {S <: Server}
     cfg = HTTPConfig(server.config.max_header_bytes, server.config.max_body_size,
                      server.config.header_timeout_ms, server.config.body_timeout_ms,
-                     server.config.idle_timeout_ms)
+                     server.config.idle_timeout_ms, server.config.max_headers,
+                     server.config.stream_timeout_ms)
     return SocketsIO{S}(server, listener, cfg,
                         Dict{UInt64, HTTPConn{Sockets.TCPSocket}}(),
                         Dict{UInt64, SocketsEntry}(),
@@ -231,7 +232,7 @@ function _sockets_accept_loop(io::SocketsIO)
             continue
         end
 
-        st = isempty(io.free) ? HTTPConn(sock) : pop!(io.free)
+        st = isempty(io.free) ? HTTPConn(sock; max_headers=io.cfg.max_headers) : pop!(io.free)
         st.handle = sock
         http_reset!(st)
         st.deadline = time() + io.cfg.header_timeout_ms / 1000

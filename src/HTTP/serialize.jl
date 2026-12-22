@@ -46,7 +46,8 @@ replaced by `Connection: close`. With `head=true` the body is suppressed while
 its length still frames the headers, as required for HEAD.
 """
 function serialize_response!(buf::Vector{UInt8}, response::Response;
-                             close::Bool=false, head::Bool=false)::Int
+                             close::Bool=false, head::Bool=false,
+                             keepalive::Bool=false)::Int
     code = response.status
     sl = status(code)
     sl_len = sizeof(sl)
@@ -67,13 +68,19 @@ function serialize_response!(buf::Vector{UInt8}, response::Response;
     end
 
     headers_len = 0
+    has_connection = false
     for (k, v) in response.headers
-        close && hdr_key_eq_ci(k, "connection") && continue
+        if hdr_key_eq_ci(k, "connection")
+            has_connection = true
+            close && continue
+        end
         forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         headers_len += sizeof(k) + 2 + sizeof(v) + 2  # "key: value\r\n"
     end
     if close
         headers_len += sizeof("Connection: close\r\n")
+    elseif keepalive && !has_connection
+        headers_len += sizeof("Connection: keep-alive\r\n")
     end
 
     has_cl = hasheader(response, "Content-Length")
@@ -107,6 +114,8 @@ function serialize_response!(buf::Vector{UInt8}, response::Response;
 
     if close
         cursor = _write_lit!(buf, cursor, "Connection: close\r\n")
+    elseif keepalive && !has_connection
+        cursor = _write_lit!(buf, cursor, "Connection: keep-alive\r\n")
     end
 
     if !has_cl && _status_auto_content_length(code)

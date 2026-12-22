@@ -105,6 +105,14 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         output = String(copy(buf[1:n]))
         @test contains(output, "Connection: keep-alive\r\n")
         @test !contains(output, "Connection: close")
+
+        n = Ciro.Core.serialize_response!(buf, resp; keepalive=true)
+        output = String(copy(buf[1:n]))
+        @test count("Connection: keep-alive", output) == 1
+        resp2 = Response(200, (), "ok")
+        n = Ciro.Core.serialize_response!(buf, resp2; keepalive=true)
+        output = String(copy(buf[1:n]))
+        @test contains(output, "Connection: keep-alive\r\n")
     end
 
     @testset "Server construction" begin
@@ -493,6 +501,11 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         server = Server(; router, port=19991, backend=:sockets)
         @test_throws ArgumentError start!(server; nworkers=-1)
         @test_throws ArgumentError start!(server; queue_depth=0)
+        @test_throws ArgumentError Server(; router, max_headers=0)
+        @test_throws ArgumentError Server(; router, stream_timeout_ms=-1)
+        @test Server(; router, max_headers=128).config.max_headers == 128
+        @test Server(; router, stream_timeout_ms=500).config.stream_timeout_ms == 500
+        @test length(Ciro.HTTP.HTTPConn(nothing; max_headers=128).hbuf.raw) == 128
         server.runtime.running[] = true
         @test_throws ArgumentError start!(server)
         server.runtime.running[] = false

@@ -237,7 +237,9 @@ function http_stream_begin(io::AbstractIO, st::HTTPConn, stream::Stream,
                         !_has_header(stream.headers, "Content-Length") &&
                         !_has_header(stream.headers, "Transfer-Encoding")
     (st.http11 && !no_content) || (st.close_after = true)
-    st.deadline = 0.0
+    cfg = io_config(io)
+    st.deadline = cfg.stream_timeout_ms > 0 ?
+                  time() + cfg.stream_timeout_ms / 1000 : 0.0
     st.phase = :streaming
 
     out = io_acquire_buffer(io, st)
@@ -626,13 +628,48 @@ function _prepare_body(io::AbstractIO, st::HTTPConn)
 
     # Expect: 100-continue — invite the body. Rejections above (400/413/501)
     # are final responses and deliberately skip the interim 100.
-    if st.http11 && (st.chunked || st.body_need > 0)
-        expect = PicoHTTPParser.header(st.hbuf, st.rbuf, "expect")
-        if expect !== nothing && contains_token_ci(expect, "100-continue")
+    expect = nothing
+    for i in 1:length(st.hbuf)
+        hdr_key_eq_ci(header_name(st.hbuf, i, st.rbuf), "expect") || continue
+        if expect !== nothing
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        end
+        expect = header_value(st.hbuf, i, st.rbuf)
+    end
+    if expect !== nothing
+        if !(st.http11 && _expect_100_only(expect))
+            _respond_and_close(io, st, fail(417, "Expectation Failed"))
+            return false
+        end
+        if st.chunked || st.body_need > 0
             _queue_continue(io, st) || return false
         end
     end
     return true
+end
+
+@inline function _expect_100_only(v::AbstractString)::Bool
+    n = ncodeunits(v)
+    i = 1
+    found = false
+    while i <= n
+        while i <= n
+            c = @inbounds codeunit(v, i)
+            (c == UInt8(',') || c == UInt8(' ') || c == UInt8('\t')) || break
+            i += 1
+        end
+        i > n && break
+        start = i
+        while i <= n
+            c = @inbounds codeunit(v, i)
+            (c == UInt8(',') || c == UInt8(' ') || c == UInt8('\t')) && break
+            i += 1
+        end
+        found = true
+        _token_eq_ci(v, start, i - 1, "100-continue") || return false
+    end
+    return found
 end
 
 const _CONTINUE_BYTES = Vector{UInt8}(codeunits("HTTP/1.1 100 Continue\r\n\r\n"))
@@ -788,7 +825,8 @@ end
 function _queue_response(io::AbstractIO, st::HTTPConn, response::Response)
     out_buf = io_acquire_buffer(io, st)
     nbytes = serialize_response!(out_buf, response; close = st.close_after,
-                                 head = st.stream_head)
+                                 head = st.stream_head,
+                                 keepalive = !st.http11 && !st.close_after)
 
     if io_write(io, st, out_buf, nbytes) != 0
         http_finalize(io, st)
