@@ -15,22 +15,24 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/lib
 make clean
-make install prefix=${prefix} DLEXT=${dlext} CC=${CC} ARCH_FLAGS= \
-    URING_CFLAGS="-I${prefix}/include" URING_LIBS="-L${prefix}/lib -luring"
+make install prefix=${prefix} DLEXT=${dlext} CC=${CC} \
+    URING_CFLAGS="-I${includedir}" URING_LIBS="-L${libdir} -luring"
 """
 
-# io_uring is Linux-only; Windows/macOS use the pure-Julia Sockets backend.
-platforms = supported_platforms(; exclude = p -> !Sys.islinux(p))
+platforms = supported_platforms()
+# io_uring is Linux-only; Windows/macOS use the pure-Julia Sockets backend in Ciro.jl.
+filter!(p -> Sys.islinux(p), platforms)
 
 products = [
     LibraryProduct("libciro", :libciro),
 ]
 
 dependencies = [
-    Dependency("Liburing_jll"),
+    Dependency("Liburing_jll"; compat="2.4"),
 ]
 
+# liburing headers require C11 <stdatomic.h>, missing in the default GCC 4.8.5.
 # The local DirectorySource only includes lib/ (no LICENSE); the Yggdrasil
 # recipe uses GitSource of the whole repo so the license audit finds LICENSE.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               julia_compat="1.10", preferred_gcc_version=v"8", require_license=false)
+               julia_compat="1.10", preferred_gcc_version=v"5", require_license=false)
