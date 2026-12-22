@@ -16,7 +16,7 @@ script = raw"""
 cd ${WORKSPACE}/srcdir/lib
 make clean
 make install prefix=${prefix} DLEXT=${dlext} CC=${CC} \
-    URING_CFLAGS="-I${includedir}" URING_LIBS="-L${libdir} -luring"
+    URING_CFLAGS="-I${includedir}" URING_LIBS="-L${libdir} -luring-ffi"
 """
 
 platforms = supported_platforms()
