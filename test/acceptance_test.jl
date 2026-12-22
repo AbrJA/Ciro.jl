@@ -212,6 +212,11 @@ get!(router, "/head", _ -> text("content"))
 get!(router, "/num", _ -> 42)
 post!(router, "/echo", ctx -> text(body(ctx)))
 get!(router, "/inject", _ -> redirect("/x\r\nX-Injected: yes"))
+get!(router, "/nocontent", _ -> Response(204, (), ""))
+get!(router, "/notmodified", _ -> Response(304, (), ""))
+get!(router, "/reset", _ -> Response(205, (), "ignored"))
+get!(router, "/explicit-head", _ -> text("GET-body"))
+head!(router, "/explicit-head", _ -> text("HEAD-body"))
 get!(router, "/slow", _ -> (sleep(0.3); text("slow")))
 get!(router, "/hold", _ -> (sleep(0.6); text("held")))
 get!(router, "/stream", _ -> stream() do w
@@ -281,6 +286,65 @@ end
                 # streaming needs AsyncExecutor; the sync server answers 500
                 @test startswith(roundtrip(port, "GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
                                  "HTTP/1.1 500")
+            end
+
+            @testset "RFC 9110/9112 request checks" begin
+                # Host validation (RFC 9112 §3.2)
+                @test startswith(roundtrip(port, "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 400")
+                @test startswith(roundtrip(port, "GET /hello HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 400")
+                @test startswith(roundtrip(port, "GET /hello HTTP/1.1\r\nHost: a b\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 400")
+
+                # absolute-form request target (RFC 9112 §3.2.2)
+                r = roundtrip(port, "GET http://example.com/hello?x=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+                @test startswith(r, "HTTP/1.1 200")
+                @test occursin("hello", r)
+
+                # fragments are not allowed in request-target
+                @test startswith(roundtrip(port, "GET /hello#frag HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 400")
+
+                # asterisk-form (RFC 9112 §3.2.4)
+                r = roundtrip(port, "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                @test startswith(r, "HTTP/1.1 200")
+                @test occursin("Allow:", r)
+                @test startswith(roundtrip(port, "GET * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 400")
+
+                # unknown / unimplemented methods -> 501 (RFC 9110 §9.1)
+                @test startswith(roundtrip(port, "TRACE /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 501")
+                @test startswith(roundtrip(port, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 501")
+
+                # Transfer-Encoding validation (RFC 9112 §6.1/§6.3)
+                @test startswith(roundtrip(port,
+                    "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"),
+                    "HTTP/1.1 501")
+                @test startswith(roundtrip(port,
+                    "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\nConnection: close\r\n\r\n0\r\n\r\n"),
+                    "HTTP/1.1 400")
+                @test startswith(roundtrip(port,
+                    "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 400")
+
+                # no-content statuses and HEAD (RFC 9110 §6.4.1, §8.6, §9.3.2)
+                r = roundtrip(port, "GET /nocontent HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"; expect_body=false)
+                @test startswith(r, "HTTP/1.1 204")
+                @test !occursin("Content-Length", r)
+                r = roundtrip(port, "GET /notmodified HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"; expect_body=false)
+                @test startswith(r, "HTTP/1.1 304")
+                @test !occursin("Content-Length", r)
+                r = roundtrip(port, "HEAD /explicit-head HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"; expect_body=false)
+                @test startswith(r, "HTTP/1.1 200")
+                @test occursin("Content-Length: 9", r)
+                @test !occursin("HEAD-body", r)
+                r = roundtrip(port, "GET /reset HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"; expect_body=false)
+                @test startswith(r, "HTTP/1.1 205")
+                @test occursin("Content-Length: 0", r)
+                @test !occursin("ignored", r)
             end
 
             @testset "keep-alive" begin

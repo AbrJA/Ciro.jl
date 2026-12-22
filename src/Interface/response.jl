@@ -63,11 +63,18 @@ end
 end
 
 function _validate_headers(headers)
+    cl_seen = false
     for (k, v) in headers
         _valid_header_name(k) ||
             throw(ArgumentError("invalid HTTP header name: $(repr(k))"))
         _valid_header_value(v) ||
             throw(ArgumentError("invalid HTTP header value for '$k': CR/LF/NUL are not allowed"))
+        if _hdr_key_eq(k, "Content-Length")
+            cl_seen && throw(ArgumentError("multiple Content-Length headers are not allowed"))
+            cl_seen = true
+        elseif _hdr_key_eq(k, "Transfer-Encoding")
+            throw(ArgumentError("Transfer-Encoding is not allowed in a Response; use stream() for chunked bodies"))
+        end
     end
     return nothing
 end
@@ -130,6 +137,7 @@ const STATUS = let
     v[422] = "HTTP/1.1 422 Unprocessable Entity\r\n"
     v[429] = "HTTP/1.1 429 Too Many Requests\r\n"
     v[500] = "HTTP/1.1 500 Internal Server Error\r\n"
+    v[501] = "HTTP/1.1 501 Not Implemented\r\n"
     v[502] = "HTTP/1.1 502 Bad Gateway\r\n"
     v[503] = "HTTP/1.1 503 Service Unavailable\r\n"
     Tuple(v)

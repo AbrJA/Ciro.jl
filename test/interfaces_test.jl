@@ -422,6 +422,23 @@ const _status = Ciro.Interface.status
         @test isempty(r2.body)
     end
 
+    @testset "Response header lookup is case-insensitive" begin
+        r = text("ok")
+        @test header(r, "content-type") == "text/plain; charset=utf-8"
+        @test header(r, "CONTENT-TYPE") == "text/plain; charset=utf-8"
+        @test hasheader(r, "content-type")
+        @test header(r, "x-missing", "d") == "d"
+        @test !hasheader(r, "x-missing")
+    end
+
+    @testset "Response rejects invalid framing headers" begin
+        @test_throws ArgumentError Response(200,
+            [("Content-Length" => "1"), ("content-length" => "1")], "a")
+        @test_throws ArgumentError Response(200, ("Transfer-Encoding" => "chunked",), "a")
+        @test_throws ArgumentError with_header(Response(200, ("Content-Length" => "1",), "a"),
+                                               "Content-Length" => "2")
+    end
+
     @testset "with_header" begin
         base = text("hi")
         tagged = with_header(base, "X-Test" => "1")

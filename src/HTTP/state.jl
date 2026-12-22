@@ -25,8 +25,8 @@ function _append_read!(st::HTTPConn, src::Ptr{UInt8}, n::Int)
     need = st.rlen + n
     if need > length(st.rbuf)
         sizehint!(st.rbuf, max(need, 2 * st.rlen, _INITIAL_RBUF))
-        resize!(st.rbuf, need)
     end
+    resize!(st.rbuf, need)
     GC.@preserve st unsafe_copyto!(pointer(st.rbuf, st.rlen + 1), src, n)
     st.rlen = need
     return
@@ -230,12 +230,13 @@ function http_stream_begin(io::AbstractIO, st::HTTPConn, stream::Stream,
                            ack::Channel{Bool})
     st.stream_ack = ack
     st.stream_final = false
+    no_content = _status_has_no_content(stream.status)
     # Frame ourselves only when the body length is unknown and the user did not
     # already provide framing headers.
-    st.stream_chunked = st.http11 && !st.stream_head &&
+    st.stream_chunked = st.http11 && !st.stream_head && !no_content &&
                         !_has_header(stream.headers, "Content-Length") &&
                         !_has_header(stream.headers, "Transfer-Encoding")
-    st.http11 || (st.close_after = true)
+    (st.http11 && !no_content) || (st.close_after = true)
     st.deadline = 0.0
     st.phase = :streaming
 
@@ -263,7 +264,7 @@ function http_stream_chunk(io::AbstractIO, st::HTTPConn, bytes::Vector{UInt8},
         _put_ack!(ack, false)
         return
     end
-    if isempty(bytes) || st.stream_head
+    if isempty(bytes) || st.stream_head || _status_has_no_content(st.t_status)
         _put_ack!(ack, true)
         return
     end
@@ -354,6 +355,7 @@ function _process(io::AbstractIO, st::HTTPConn)
         # (per-route limits, Expect, HEAD body suppression).
         st.http11 = UInt8(minor_version(st.hbuf)) >= 1
         st.stream_head = Methods.from_string(request_method(st.hbuf, st.rbuf)) == Methods.HEAD
+        _validate_request_head(io, st) || return :done
         st.route = _early_route(io, st)
         _telemetry_begin(io, st)
         _prepare_body(io, st) || return :done
@@ -378,6 +380,176 @@ function _process(io::AbstractIO, st::HTTPConn)
         _complete_request(io, st)
     end
     return :done
+end
+
+@inline function _is_host_char(b::UInt8)::Bool
+    (UInt8('a') <= b <= UInt8('z')) && return true
+    (UInt8('A') <= b <= UInt8('Z')) && return true
+    (UInt8('0') <= b <= UInt8('9')) && return true
+    return b in (UInt8('-'), UInt8('.'), UInt8('_'), UInt8('~'),
+                 UInt8('!'), UInt8('$'), UInt8('&'), UInt8('\''), UInt8('('), UInt8(')'),
+                 UInt8('*'), UInt8('+'), UInt8(','), UInt8(';'), UInt8('='))
+end
+
+@inline _is_hex_byte(b::UInt8)::Bool =
+    (UInt8('0') <= b <= UInt8('9')) || (UInt8('a') <= b <= UInt8('f')) ||
+    (UInt8('A') <= b <= UInt8('F'))
+
+@inline function _valid_port(s::AbstractString, lo::Int, hi::Int)::Bool
+    lo > hi && return false
+    @inbounds for i in lo:hi
+        b = codeunit(s, i)
+        (UInt8('0') <= b <= UInt8('9')) || return false
+    end
+    return true
+end
+
+"""RFC 9110 §7.2 `Host = uri-host [ ":" port ]` validation (no allocation)."""
+function _valid_host_value(v::AbstractString)::Bool
+    n = ncodeunits(v)
+    n == 0 && return false
+    if @inbounds(codeunit(v, 1)) == UInt8('[')
+        close = 0
+        for i in 2:n
+            if @inbounds(codeunit(v, i)) == UInt8(']')
+                close = i
+                break
+            end
+        end
+        close <= 2 && return false
+        @inbounds for i in 2:(close - 1)
+            b = codeunit(v, i)
+            (_is_hex_byte(b) || b == UInt8(':') || b == UInt8('.') || b == UInt8('%') ||
+             b == UInt8('-') || b == UInt8('_') || b == UInt8('~') ||
+             b == UInt8('v') || b == UInt8('V')) || return false
+        end
+        close == n && return true
+        @inbounds codeunit(v, close + 1) == UInt8(':') || return false
+        return _valid_port(v, close + 2, n)
+    end
+    colon = 0
+    for i in 1:n
+        if @inbounds(codeunit(v, i)) == UInt8(':')
+            colon = i
+            break
+        end
+    end
+    host_hi = colon == 0 ? n : colon - 1
+    host_hi < 1 && return false
+    i = 1
+    while i <= host_hi
+        b = @inbounds codeunit(v, i)
+        if b == UInt8('%')
+            (i + 2 <= host_hi && _is_hex_byte(codeunit(v, i + 1)) &&
+             _is_hex_byte(codeunit(v, i + 2))) || return false
+            i += 3
+        elseif _is_host_char(b)
+            i += 1
+        else
+            return false
+        end
+    end
+    colon == 0 && return true
+    for i in (colon + 1):n
+        @inbounds codeunit(v, i) == UInt8(':') && return false
+    end
+    return _valid_port(v, colon + 1, n)
+end
+
+"""Validate Host and request-target (RFC 9112 §3.2). Returns `false` if answered."""
+function _validate_request_head(io::AbstractIO, st::HTTPConn)::Bool
+    hb = st.hbuf
+    buf = st.rbuf
+    host_count = 0
+    host_val = nothing
+    for i in 1:length(hb)
+        name = header_name(hb, i, buf)
+        hdr_key_eq_ci(name, "host") || continue
+        host_count += 1
+        if host_count > 1
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        end
+        host_val = header_value(hb, i, buf)
+    end
+    if host_count == 0
+        if st.http11
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        end
+    elseif !_valid_host_value(host_val::AbstractString)
+        _respond_and_close(io, st, fail(400, "Bad Request"))
+        return false
+    end
+    target = request_target(hb, buf)
+    for i in 1:ncodeunits(target)
+        if @inbounds(codeunit(target, i)) == UInt8('#')
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        end
+    end
+    if Interface._absolute_path_start(target) != 0
+        r = Interface._absolute_authority_range(target)
+        if isempty(r) || !_valid_host_value(SubString(target, first(r), last(r)))
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        end
+    end
+    return true
+end
+
+@inline function _token_eq_ci(s::AbstractString, lo::Int, hi::Int, word::String)::Bool
+    len = hi - lo + 1
+    len == ncodeunits(word) || return false
+    @inbounds for k in 1:len
+        c = codeunit(s, lo + k - 1)
+        c = (UInt8('A') <= c <= UInt8('Z')) ? (c | 0x20) : c
+        c == codeunit(word, k) || return false
+    end
+    return true
+end
+
+"""Classify a request `Transfer-Encoding` value: 0 = chunked only, 400 = bad framing,
+501 = unsupported transfer coding."""
+function _classify_transfer_encoding(te::AbstractString)::Int
+    n = ncodeunits(te)
+    i = 1
+    count = 0
+    all_chunked = true
+    last_chunked = false
+    while i <= n
+        while i <= n
+            c = @inbounds codeunit(te, i)
+            (c == UInt8(',') || c == UInt8(' ') || c == UInt8('\t')) || break
+            i += 1
+        end
+        i > n && break
+        start = i
+        while i <= n
+            c = @inbounds codeunit(te, i)
+            (c == UInt8(',') || c == UInt8(';')) && break
+            i += 1
+        end
+        stop = i - 1
+        while stop >= start
+            c = @inbounds codeunit(te, stop)
+            (c == UInt8(' ') || c == UInt8('\t')) && (stop -= 1; continue)
+            break
+        end
+        stop < start && return 400
+        chunked = _token_eq_ci(te, start, stop, "chunked")
+        count += 1
+        all_chunked &= chunked
+        last_chunked = chunked
+        while i <= n && @inbounds(codeunit(te, i)) != UInt8(',')
+            i += 1
+        end
+        i <= n && (i += 1)
+    end
+    count == 0 && return 400
+    last_chunked || return 400
+    all_chunked || return 501
+    count == 1 ? 0 : 400
 end
 
 """Parse framing headers. Returns `false` (and answers) on an invalid request."""
@@ -408,16 +580,19 @@ function _prepare_body(io::AbstractIO, st::HTTPConn)
     end
 
     if te !== nothing
-        if contains_token_ci(te, "chunked")
-            st.chunked = true
-            st.body_need = 0
-            st.bodylen = 0
-            st.chunklen = 0
-            st.fed = st.header_len
-        else
+        kind = _classify_transfer_encoding(te)
+        if kind == 400
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        elseif kind == 501
             _respond_and_close(io, st, fail(501, "Not Implemented"))
             return false
         end
+        st.chunked = true
+        st.body_need = 0
+        st.bodylen = 0
+        st.chunklen = 0
+        st.fed = st.header_len
     elseif cl !== nothing
         if cl > _effective_max_body(io, st)
             _respond_and_close(io, st, fail(413, "Content Too Large"))
@@ -541,8 +716,11 @@ function _complete_request(io::AbstractIO, st::HTTPConn)
         n = st.carrylen
         st.carrylen = 0
         if n > 0
-            length(st.rbuf) < n && resize!(st.rbuf, max(n, _INITIAL_RBUF))
+            length(st.rbuf) < n && sizehint!(st.rbuf, max(n, _INITIAL_RBUF))
+            resize!(st.rbuf, n)
             GC.@preserve st unsafe_copyto!(pointer(st.rbuf), pointer(st.carry), n)
+        else
+            resize!(st.rbuf, 0)
         end
         st.rlen = n
     else
@@ -550,6 +728,7 @@ function _complete_request(io::AbstractIO, st::HTTPConn)
         leftover = st.rlen - consumed
         leftover > 0 && copyto!(st.rbuf, 1, st.rbuf, consumed + 1, leftover)
         st.rlen = max(leftover, 0)
+        resize!(st.rbuf, st.rlen)
     end
 
     st.hdr_scanned = 0
@@ -588,7 +767,8 @@ end
 """Serialize and queue a response. Returns `false` if it could not be queued."""
 function _queue_response(io::AbstractIO, st::HTTPConn, response::Response)
     out_buf = io_acquire_buffer(io)
-    nbytes = serialize_response!(out_buf, response; close = st.close_after)
+    nbytes = serialize_response!(out_buf, response; close = st.close_after,
+                                 head = st.stream_head)
 
     if io_write(io, st, out_buf, nbytes) != 0
         http_finalize(io, st)

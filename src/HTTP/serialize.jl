@@ -23,25 +23,43 @@ const _DATE_SEC      = Threads.Atomic{Int}(0)
     return _DATE_STR[]
 end
 
+"1xx, 204, 304 and 205 responses have no content (RFC 9110 §6.4.1, §15.3.6)."
+@inline _status_has_no_content(code::Int)::Bool =
+    (100 <= code < 200) || code == 204 || code == 304 || code == 205
+
+"A server MUST NOT send Content-Length in 1xx or 204 responses (RFC 9110 §8.6)."
+@inline _status_forbids_content_length(code::Int)::Bool =
+    (100 <= code < 200) || code == 204
+
+"Whether a Content-Length header may be generated automatically (not 1xx/204/304)."
+@inline _status_auto_content_length(code::Int)::Bool =
+    !((100 <= code < 200) || code == 204 || code == 304)
+
 """
-    serialize_response!(buf::Vector{UInt8}, response::Response; close::Bool=false) -> Int
+    serialize_response!(buf::Vector{UInt8}, response::Response;
+                        close::Bool=false, head::Bool=false) -> Int
 
 Serialize HTTP response into pre-allocated buffer. Returns bytes written.
 The body may be an `AbstractString` or an `AbstractVector{UInt8}`; bytes are
 copied straight into `buf`. With `close=true` any user `Connection` header is
-replaced by `Connection: close`.
+replaced by `Connection: close`. With `head=true` the body is suppressed while
+its length still frames the headers, as required for HEAD.
 """
 function serialize_response!(buf::Vector{UInt8}, response::Response;
-                             close::Bool=false)::Int
-    sl = status(response.status)
+                             close::Bool=false, head::Bool=false)::Int
+    code = response.status
+    sl = status(code)
     sl_len = sizeof(sl)
 
     body_data = response.body
-    body_len = _body_length(body_data)
+    no_content = _status_has_no_content(code)
+    forbid_cl = _status_forbids_content_length(code)
+    body_len = no_content ? 0 : _body_length(body_data)
 
     headers_len = 0
     for (k, v) in response.headers
         close && hdr_key_eq_ci(k, "connection") && continue
+        forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         headers_len += sizeof(k) + 2 + sizeof(v) + 2  # "key: value\r\n"
     end
     if close
@@ -52,7 +70,7 @@ function serialize_response!(buf::Vector{UInt8}, response::Response;
     has_date = hasheader(response, "Date")
     date_str = has_date ? "" : _http_date()
 
-    if !has_cl
+    if !has_cl && _status_auto_content_length(code)
         headers_len += 16 + _ndigits(body_len) + 2  # "Content-Length: N\r\n"
     end
     if !has_date
@@ -70,6 +88,7 @@ function serialize_response!(buf::Vector{UInt8}, response::Response;
 
     for (k, v) in response.headers
         close && hdr_key_eq_ci(k, "connection") && continue
+        forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         cursor = _write_str!(buf, cursor, k)
         cursor = _write_lit!(buf, cursor, ": ")
         cursor = _write_str!(buf, cursor, v)
@@ -80,7 +99,7 @@ function serialize_response!(buf::Vector{UInt8}, response::Response;
         cursor = _write_lit!(buf, cursor, "Connection: close\r\n")
     end
 
-    if !has_cl
+    if !has_cl && _status_auto_content_length(code)
         cursor = _write_lit!(buf, cursor, "Content-Length: ")
         cursor = _write_int!(buf, cursor, body_len)
         cursor = _write_lit!(buf, cursor, "\r\n")
@@ -94,7 +113,7 @@ function serialize_response!(buf::Vector{UInt8}, response::Response;
 
     cursor = _write_lit!(buf, cursor, "\r\n")
 
-    if body_len > 0
+    if !no_content && !head && body_len > 0
         cursor = _write_body!(buf, cursor, body_data)
     end
 
@@ -115,17 +134,20 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
                          chunked::Bool, close::Bool)::Int
     sl = status(code)
     sl_len = sizeof(sl)
+    chunked = chunked && !_status_has_no_content(code)
+    forbid_cl = _status_forbids_content_length(code)
 
     headers_len = 0
     for (k, v) in headers
+        forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         headers_len += sizeof(k) + 2 + sizeof(v) + 2
     end
 
     has_date = false
     has_connection = false
     for (k, _) in headers
-        k == "Date" && (has_date = true)
-        k == "Connection" && (has_connection = true)
+        hdr_key_eq_ci(k, "date") && (has_date = true)
+        hdr_key_eq_ci(k, "connection") && (has_connection = true)
     end
     date_str = has_date ? "" : _http_date()
 
@@ -147,6 +169,7 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
     cursor = _write_str!(buf, cursor, sl)
 
     for (k, v) in headers
+        forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         cursor = _write_str!(buf, cursor, k)
         cursor = _write_lit!(buf, cursor, ": ")
         cursor = _write_str!(buf, cursor, v)

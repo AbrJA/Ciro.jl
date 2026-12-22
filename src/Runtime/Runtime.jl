@@ -20,6 +20,8 @@ export AsyncExecutor, shed_count, pending_count
 
 include("executor.jl")
 
+const _ALLOW_ALL = Methods.allow_header(0x7f)
+
 # Transport contract
 
 """
@@ -117,8 +119,16 @@ function dispatch(router::AbstractRouter, executor::AbstractExecutor,
                   catcher::AbstractCatcher, request::Request,
                   captures::Vector{Pair{Symbol,UnitRange{Int}}},
                   result::Union{Nothing,RouteResult})::Response
+    method = Methods.from_string(request.method)
+    if method == Methods.UNKNOWN
+        return fail(501, "Not Implemented")
+    end
+    if request.path == "*"
+        (isempty(request.query) && method == Methods.OPTIONS) ||
+            return fail(400, "Bad Request")
+        return Response(200, ("Allow" => _ALLOW_ALL,), "")
+    end
     if result === nothing
-        method = Methods.from_string(request.method)
         result = route!(router, method, request.path, captures)
     end
 
@@ -186,13 +196,25 @@ function dispatch_async(router::AbstractRouter, executor::AbstractExecutor,
                         catcher::AbstractCatcher, request::Request, reply,
                         captures::Vector{Pair{Symbol,UnitRange{Int}}},
                         result::Union{Nothing,RouteResult})::Bool
+    method = Methods.from_string(request.method)
+    if method == Methods.UNKNOWN
+        reply(fail(501, "Not Implemented"))
+        return false
+    end
+    if request.path == "*"
+        if isempty(request.query) && method == Methods.OPTIONS
+            reply(Response(200, ("Allow" => _ALLOW_ALL,), ""))
+        else
+            reply(fail(400, "Bad Request"))
+        end
+        return false
+    end
     if !isasync(executor)
         reply(dispatch(router, executor, catcher, request, captures, result))
         return false
     end
 
     if result === nothing
-        method = Methods.from_string(request.method)
         result = route!(router, method, request.path, captures)
     end
 
