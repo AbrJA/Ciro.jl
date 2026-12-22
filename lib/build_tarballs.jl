@@ -28,7 +28,8 @@ products = [
 ]
 
 dependencies = [
-    Dependency("Liburing_jll"; compat="2.4"),
+    # 2.8 is the oldest Liburing_jll release with artifacts for all Linux platforms.
+    Dependency("Liburing_jll"; compat="2.8"),
 ]
 
 # liburing headers require C11 <stdatomic.h>, missing in the default GCC 4.8.5.
