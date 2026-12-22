@@ -10,7 +10,7 @@ HTTP server engine. Provides:
 module Core
 
 using ..Interface
-using ..Interface: Request, RequestContext, Response, Context, RouteResult, matched, not_found, method_not_allowed, log!, execute!, freeze!
+using ..Interface: Request, RequestContext, Response, RouteResult, matched, not_found, method_not_allowed, log!, execute!, freeze!
 import ..Interface: stop!, _TelemetryCatcher
 using ..Backend
 using ..Runtime: dispatch, dispatch_async

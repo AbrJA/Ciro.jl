@@ -1,7 +1,7 @@
 # Architecture
 
 ```text
-Interface   contracts and value types (Request/Response/Context, traits)
+Interface   contracts and value types (Request, Response, RequestContext, traits)
     ↑
 Router      trie matching, params, groups, HEAD/405
     ↑
@@ -22,7 +22,7 @@ both adapters run the same wire acceptance suite.
 
 ```
 Ciro.jl
-├── Interface   → Context, Request/Response, Stream, telemetry, abstract traits
+├── Interface   → Request/Response, RequestContext, Stream, telemetry, abstract traits
 ├── Router      → trie routing with typed parameters
 ├── Runtime     → single dispatch pipeline + AsyncExecutor
 ├── HTTP        → connection state machine, serialization, AbstractIO seam

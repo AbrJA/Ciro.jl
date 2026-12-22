@@ -1,5 +1,6 @@
 using Test
 using Ciro
+using Ciro.Runtime: dispatch
 using PicoHTTPParser
 
 
@@ -34,7 +35,7 @@ using PicoHTTPParser
         @test matched(result)
         raw = Vector{UInt8}("GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
-        ctx = Context(req, result.params)
+        ctx = RequestContext(req, result.params)
         resp = result.handler(ctx)
         @test resp.status == 200
         @test param(ctx, :id) == "42"
@@ -44,7 +45,7 @@ using PicoHTTPParser
         @test matched(result2)
         raw2 = Vector{UInt8}("GET /users/7/posts/99 HTTP/1.1\r\nHost: x\r\n\r\n")
         req2 = PicoHTTPParser.parse_request(raw2)
-        ctx2 = Context(req2, result2.params)
+        ctx2 = RequestContext(req2, result2.params)
         resp2 = result2.handler(ctx2)
         @test param(ctx2, :id) == "7"
         @test param(ctx2, :post_id) == "99"
@@ -99,7 +100,7 @@ using PicoHTTPParser
         @test matched(result)
         @test result.handler isa Endpoint
         @test result.handler.metadata === :model
-        @test result.handler(Context(Ciro.Request("GET", "/predict"))).status == 200
+        @test result.handler(RequestContext(Ciro.Request("GET", "/predict"))).status == 200
     end
 
     @testset "Priority: static > param > wildcard" begin
@@ -114,17 +115,17 @@ using PicoHTTPParser
         # Static wins over param
         result = route(r, Methods.GET, "/items/special")
         @test matched(result)
-        resp = result.handler(Context(req, result.params))
+        resp = result.handler(RequestContext(req, result.params))
         @test String(resp.body) == "static"
 
         result2 = route(r, Methods.GET, "/items/123")
         @test matched(result2)
-        resp2 = result2.handler(Context(req, result2.params))
+        resp2 = result2.handler(RequestContext(req, result2.params))
         @test String(resp2.body) == "param"
 
         result3 = route(r, Methods.GET, "/items/a/b")
         @test matched(result3)
-        resp3 = result3.handler(Context(req, result3.params))
+        resp3 = result3.handler(RequestContext(req, result3.params))
         @test String(resp3.body) == "wildcard"
     end
 
@@ -139,16 +140,16 @@ using PicoHTTPParser
         req = PicoHTTPParser.parse_request(raw)
 
         r1 = route(r, Methods.GET, "/resource")
-        @test String(r1.handler(Context(req, r1.params)).body) == "get"
+        @test String(r1.handler(RequestContext(req, r1.params)).body) == "get"
 
         r2 = route(r, Methods.POST, "/resource")
-        @test String(r2.handler(Context(req, r2.params)).body) == "post"
+        @test String(r2.handler(RequestContext(req, r2.params)).body) == "post"
 
         r3 = route(r, Methods.PUT, "/resource")
-        @test String(r3.handler(Context(req, r3.params)).body) == "put"
+        @test String(r3.handler(RequestContext(req, r3.params)).body) == "put"
 
         r4 = route(r, Methods.DELETE, "/resource")
-        @test String(r4.handler(Context(req, r4.params)).body) == "delete"
+        @test String(r4.handler(RequestContext(req, r4.params)).body) == "delete"
     end
 
     @testset "Handler invocation with params" begin
@@ -159,7 +160,7 @@ using PicoHTTPParser
         req = PicoHTTPParser.parse_request(raw)
 
         result = route(r, Methods.GET, "/hello/Julia")
-        resp = result.handler(Context(req, result.params))
+        resp = result.handler(RequestContext(req, result.params))
         @test resp.status == 200
         @test String(resp.body) == "Hello, Julia!"
     end
@@ -182,7 +183,7 @@ using PicoHTTPParser
 
         result = route(r, Methods.GET, "/users/42")
         @test matched(result)
-        ctx = Context(req, result.params)
+        ctx = RequestContext(req, result.params)
         resp = result.handler(ctx)
         @test String(resp.body) == "user 42"
         @test param(ctx, Int, :id) == 42
@@ -196,7 +197,7 @@ using PicoHTTPParser
         # Untyped param accepts anything
         result3 = route(r, Methods.GET, "/files/report.pdf")
         @test matched(result3)
-        resp3 = result3.handler(Context(req, result3.params))
+        resp3 = result3.handler(RequestContext(req, result3.params))
         @test String(resp3.body) == "file report.pdf"
     end
 
@@ -213,15 +214,15 @@ using PicoHTTPParser
 
         result = route(r, Methods.GET, "/api/v1/users")
         @test matched(result)
-        @test String(result.handler(Context(req, result.params)).body) == "users list"
+        @test String(result.handler(RequestContext(req, result.params)).body) == "users list"
 
         result2 = route(r, Methods.POST, "/api/v1/users")
         @test matched(result2)
-        @test String(result2.handler(Context(req, result2.params)).body) == "user created"
+        @test String(result2.handler(RequestContext(req, result2.params)).body) == "user created"
 
         result3 = route(r, Methods.GET, "/api/v1/items/77")
         @test matched(result3)
-        @test String(result3.handler(Context(req, result3.params)).body) == "item 77"
+        @test String(result3.handler(RequestContext(req, result3.params)).body) == "item 77"
 
         @test not_found(route(r, Methods.GET, "/api/v1/other"))
     end
@@ -260,24 +261,24 @@ using PicoHTTPParser
 
         result = route(r, Methods.HEAD, "/page")
         @test matched(result)
-        resp = result.handler(Context(req, result.params))
+        resp = result.handler(RequestContext(req, result.params))
         @test resp.status == 200
         @test isempty(resp.body)  # HEAD = no body
         @test header(resp, "Content-Length") == "5"
 
         # A non-Response GET is normalized, not an error.
-        num = route(r, Methods.HEAD, "/num").handler(Context(req, nothing))
+        num = route(r, Methods.HEAD, "/num").handler(RequestContext(req, nothing))
         @test num.status == 200
         @test header(num, "Content-Length") == "2"
 
         # A streaming GET passes the Stream through; the HTTP layer sends
         # headers only and never runs the body.
-        s = route(r, Methods.HEAD, "/stream").handler(Context(req, nothing))
+        s = route(r, Methods.HEAD, "/stream").handler(RequestContext(req, nothing))
         @test s isa Stream
 
         # Content-Length is byte length, not character count.
         get!(r, "/utf8", req -> text("é"))
-        u = route(r, Methods.HEAD, "/utf8").handler(Context(req, nothing))
+        u = route(r, Methods.HEAD, "/utf8").handler(RequestContext(req, nothing))
         @test header(u, "Content-Length") == "2"
     end
 
@@ -382,7 +383,7 @@ using PicoHTTPParser
         @test matched(result)
         raw = Vector{UInt8}("GET /a/1/b/2/c/3 HTTP/1.1\r\nHost: x\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
-        ctx = Context(req, result.params)
+        ctx = RequestContext(req, result.params)
         @test param(ctx, :x) == "1"
         @test param(ctx, :y) == "2"
         @test param(ctx, :z) == "3"
@@ -416,7 +417,7 @@ using PicoHTTPParser
         @test matched(result)
         raw = Vector{UInt8}("GET /files/my-file_v2.tar.gz HTTP/1.1\r\nHost: x\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
-        ctx = Context(req, result.params)
+        ctx = RequestContext(req, result.params)
         @test param(ctx, :name) == "my-file_v2.tar.gz"
     end
 

@@ -1,5 +1,6 @@
 using Test
 using Ciro
+using Ciro.Runtime: Application, dispatch
 
 @testset "Streaming" begin
 

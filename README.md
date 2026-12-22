@@ -140,10 +140,10 @@ router = Trie()
 get!(router, "/echo/:id::Int", ctx -> begin
     p  = path(ctx)
     q  = query(ctx)
-    qp = queryparams(ctx)
+    qp = query_params(ctx)
     ct = header(ctx, "Content-Type")
     data  = body(ctx)
-    bytes = rawbody(ctx)
+    bytes = raw_body(ctx)
     json("{\"id\":$(param(ctx, Int, :id))}")
 end)
 
@@ -176,7 +176,7 @@ get!(router, "/audit", ctx -> begin
 end)
 ```
 
-`body(ctx)` and `rawbody(ctx)` already return owned copies; retain one if the
+`body(ctx)` and `raw_body(ctx)` already return owned copies; retain one if the
 request must outlive the handler.
 
 ### Async handlers
@@ -271,7 +271,7 @@ struct WithAuth{H}
     token   :: String
 end
 
-function (m::WithAuth)(ctx::Context)
+function (m::WithAuth)(ctx::RequestContext)
     header(ctx, "Authorization") == "Bearer $(m.token)" || return fail(401, "Unauthorized")
     return m.handler(ctx)
 end
@@ -288,7 +288,7 @@ builder responses (`text`, `html`, `json`, `fail`, `redirect`).
 ## Architecture
 
 ```text
-Interface   contracts and value types (Request/Response/Context, traits)
+Interface   contracts and value types (Request, Response, RequestContext, traits)
     ↑
 Router      trie matching, params, groups, HEAD/405
     ↑

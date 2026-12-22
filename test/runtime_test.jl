@@ -1,5 +1,8 @@
 using Test
 using Ciro
+using Ciro.Runtime: Application, AbstractTransport, TransportToken, FakeTransport,
+    dispatch, dispatch_async, handle, run_once!, serve!, enqueue!, response_for,
+    send_response!, close!, transport_state, start_transport!, stop_transport!
 using PicoHTTPParser
 
 @testset "Runtime" begin
@@ -62,7 +65,7 @@ using PicoHTTPParser
     @testset "Custom executor in runtime" begin
         struct TaggingExecutor <: AbstractExecutor end
         Ciro.Interface.execute!(::TaggingExecutor, endpoint, ctx) =
-            text("tagged:$(String(rawbody(ctx)))")
+            text("tagged:$(String(raw_body(ctx)))")
         router = Trie()
         post!(router, "/echo", _ -> text("raw"))
         app = Application(; router, executor=TaggingExecutor())

@@ -38,7 +38,7 @@ import PicoHTTPParser
 
 # Public API
 # Types
-export RequestContext, Context, Request, Response, Endpoint, RouteResult, Methods
+export RequestContext, Request, Response, Endpoint, RouteResult, Methods
 export RouteLimits, route_limits
 
 # Response builders
@@ -46,13 +46,13 @@ export text, html, json, redirect, fail, with_header
 export Stream, StreamWriter, StreamClosedError, stream, sse, sse_comment
 
 # Request access
-export header, hasheader, body, rawbody, content_type
-export path, query, queryparams, param
+export header, hasheader, body, raw_body, content_type
+export path, query, query_params, param
 
 # Routing
 export Trie, register!, route, route!, freeze!
 export matched, not_found, method_not_allowed
-export get!, post!, put!, delete!, patch!, head!, options!, group!
+export post!, patch!, head!, options!, group!
 
 # Server
 export Server, start!, stop!
@@ -68,11 +68,6 @@ export IOUringBackend, io_uring_available
 export NullLogger, DefaultCatcher
 export Severity, Debug, Info, Warn, Error, Fatal
 export log!, intercept, start_backend!, stop_backend!
-
-# Runtime (transport-independent)
-export Application, AbstractTransport, TransportToken, FakeTransport
-export dispatch, dispatch_async, handle, run_once!, serve!, enqueue!, response_for
-export send_response!, close!, transport_state
 
 # Precompilation
 using PrecompileTools

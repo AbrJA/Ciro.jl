@@ -529,7 +529,7 @@ using Sockets
     @testset "Dispatch with query string preservation" begin
         router = Trie()
         get!(router, "/api", ctx -> begin
-            qp = queryparams(ctx)
+            qp = query_params(ctx)
             json("{\"count\":$(length(qp))}")
         end)
 

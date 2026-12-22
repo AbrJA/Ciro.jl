@@ -46,7 +46,10 @@ Required: `log!(logger, level::Severity, msg::String)`
 """
 abstract type AbstractLogger end
 
-@enum Severity Debug=1 Info Warn Error Fatal
+using Base.CoreLogging: LogLevel, Debug, Info, Warn, Error
+
+const Severity = LogLevel
+const Fatal = LogLevel(3000)
 
 function log! end
 

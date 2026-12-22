@@ -65,11 +65,11 @@ end
 body(req::PicoHTTPParser.Request)::String = body(Request(req))
 
 """Get raw request body bytes (one owned copy, safe to retain)."""
-function rawbody(req::Request)::Vector{UInt8}
+function raw_body(req::Request)::Vector{UInt8}
     Vector{UInt8}(req.body)
 end
 
-rawbody(req::PicoHTTPParser.Request)::Vector{UInt8} = rawbody(Request(req))
+raw_body(req::PicoHTTPParser.Request)::Vector{UInt8} = raw_body(Request(req))
 
 """Get Content-Type of request."""
 function content_type(req::Request)::String
@@ -79,10 +79,10 @@ end
 content_type(req::PicoHTTPParser.Request)::String = content_type(Request(req))
 
 body(ctx::RequestContext)::String         = body(ctx.request)
-rawbody(ctx::RequestContext)::Vector{UInt8} = rawbody(ctx.request)
+raw_body(ctx::RequestContext)::Vector{UInt8} = raw_body(ctx.request)
 content_type(ctx::RequestContext)::String  = content_type(ctx.request)
 
-export body, rawbody, content_type
+export body, raw_body, content_type
 
 # Path & Query
 
@@ -97,7 +97,7 @@ export body, rawbody, content_type
 @inline query(req::PicoHTTPParser.Request)::String = query(Request(req))
 
 """Parse query string into key-value pairs."""
-function queryparams(req::Request)::Dict{String,String}
+function query_params(req::Request)::Dict{String,String}
     qs = query(req)
     result = Dict{String,String}()
     isempty(qs) && return result
@@ -109,13 +109,13 @@ function queryparams(req::Request)::Dict{String,String}
     return result
 end
 
-queryparams(req::PicoHTTPParser.Request)::Dict{String,String} = queryparams(Request(req))
+query_params(req::PicoHTTPParser.Request)::Dict{String,String} = query_params(Request(req))
 
 @inline path(ctx::RequestContext)                             = path(ctx.request)
 @inline query(ctx::RequestContext)::String                    = query(ctx.request)
-queryparams(ctx::RequestContext)::Dict{String,String}         = queryparams(ctx.request)
+query_params(ctx::RequestContext)::Dict{String,String}         = query_params(ctx.request)
 
-export path, query, queryparams
+export path, query, query_params
 
 # Route Parameter Access
 

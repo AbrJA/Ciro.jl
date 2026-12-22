@@ -5,7 +5,7 @@ using ..Interface: Request, Response, Methods, AbstractRouter, RouteResult,
                    route!, Endpoint, matched, not_found,
                    method_not_allowed, text, fail, _body_length
 
-export Trie, get!, post!, put!, delete!, patch!, head!, options!, group!, freeze!
+export Trie, post!, patch!, head!, options!, group!, freeze!
 
 import Base: get!, put!, delete!
 
