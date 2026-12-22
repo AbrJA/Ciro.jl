@@ -23,6 +23,10 @@ lib/*.dll
 target/
 bench/
 
+# BinaryBuilder working dirs
+/build/
+/products/
+
 # Local scratch / runtime files
 /test_minimal.jl
 *.tmp
