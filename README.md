@@ -5,8 +5,8 @@ backend for Linux and a portable Sockets backend that runs anywhere Julia
 does. It is built for REST APIs and model serving, where handlers can be slow
 and responses are often streamed.
 
-[![Build Status](https://github.com/AbrJA/Ciro.jl/workflows/CI/badge.svg)](https://github.com/AbrJA/Ciro.jl/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](#license)
+[![Build Status](https://github.com/AbrJA/Ciro.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/AbrJA/Ciro.jl/actions/workflows/CI.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Julia 1.10+](https://img.shields.io/badge/Julia-1.10%2B-9558B2.svg)](#requirements)
 
 ## Features
@@ -319,7 +319,7 @@ julia --project=. -e 'using Pkg; Pkg.test()'
 
 The test suite includes Aqua, JET, and wire-level acceptance tests that start
 real servers for both backends. The `julia` blocks in this README (except the
-ones that start a server) are also executed by the tests.
+installation and server-start examples) are also executed by the tests.
 
 ## Status and Limitations
 

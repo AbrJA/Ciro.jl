@@ -1,21 +1,27 @@
 # Ciro.jl
 
-High-performance HTTP framework for Julia, built on Linux `io_uring` with a
-portable sockets fallback, zero-copy request views, and type-stable routing.
+An HTTP/1.1 server framework for Julia with two I/O backends: io_uring on
+Linux and a portable Sockets backend that runs anywhere Julia does. It is built
+for REST APIs and model serving, where handlers can be slow and responses are
+often streamed.
 
 ## Overview
 
-Ciro.jl is designed for serving machine learning models with maximum throughput
-and minimum latency. It provides:
-
-- **io_uring backend** for kernel-level async I/O, plus a portable `Sockets`
-  backend (auto-selected on Windows/macOS via `backend=:auto`)
-- **Thread-per-core architecture** with `SO_REUSEPORT`
-- **Async executor** so slow handlers (model inference) never block the event loop
-- **Streaming and SSE** with chunked framing and backpressure
-- **Type-stable trie router** with typed parameters, groups, and wildcards
-- **Zero-alloc steady state** via pool-based memory management
-- **Minimal dependencies** — only `PicoHTTPParser`
+- **Two I/O backends**: io_uring on Linux (thread-per-core, `SO_REUSEPORT`)
+  and portable Sockets elsewhere. `backend=:auto` (the default) selects the
+  best available backend.
+- **Zero-copy request views**: method, target, headers and body point into the
+  connection buffer.
+- **Async execution and streaming**: a bounded worker pool with `503` shedding,
+  chunked streaming, Server-Sent Events, and per-chunk backpressure.
+- **HTTP/1.1 checks and limits**: timeouts, body/connection caps, `Host` and
+  framing validation, `Expect: 100-continue`, `HEAD`/`204`/`304` handling, and
+  `501` for unimplemented methods.
+- **Trie router**: typed parameters, groups, wildcards, and `405` with `Allow`.
+- **Telemetry and shutdown**: `ServerMetrics`, `AccessLog`, custom
+  `AbstractTelemetry`, and graceful draining.
+- **Small dependency footprint**: `PicoHTTPParser`, `StringViews`, and
+  `PrecompileTools`, plus the `Dates` and `Sockets` standard libraries.
 
 ## Module Structure
 
@@ -32,5 +38,6 @@ Ciro.jl
 ## API
 
 ```@autodocs
-Modules = [Ciro]
+Modules = [Ciro, Ciro.Interface, Ciro.Router, Ciro.Runtime, Ciro.HTTP, Ciro.Backend, Ciro.Core]
+Private = false
 ```

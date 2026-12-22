@@ -11,6 +11,11 @@ Optional: `register!(router, method::UInt8, pattern::String, handler)`,
 """
 abstract type AbstractRouter end
 
+"""
+    route(router::AbstractRouter, method::UInt8, path::AbstractString) -> RouteResult
+
+Dispatch a request through `router` and return a `RouteResult`.
+"""
 function route end
 function register! end
 
