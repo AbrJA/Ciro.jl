@@ -17,8 +17,9 @@ often streamed.
   connection buffer.
 - **Async execution and streaming**: a bounded worker pool with `503` shedding,
   chunked streaming, Server-Sent Events, and backpressure.
-- **HTTP/1.1 compliance and limits**: timeouts, body/connection caps, framing
-  validation, and safe handling of `HEAD` and no-content responses.
+- **HTTP/1.1 compliance and limits**: timeouts, per-route limits,
+  body/connection caps, framing validation, and safe handling of `HEAD` and
+  no-content responses.
 - **Trie router**: typed parameters, groups, and wildcards.
 - **Telemetry and graceful shutdown**: `ServerMetrics`, `AccessLog`, custom
   telemetry, and draining.
@@ -59,6 +60,36 @@ post!(router, "/predict", ctx -> json("""{"prediction":0.42}"""))
 server = Server(; router, port=8080)
 start!(server)
 ```
+
+## Routing
+
+```julia
+router = Trie()
+get!(router, "/models/:name", ctx -> text(param(ctx, :name)))
+get!(router, "/users/:id::Int", ctx -> text("id=$(param(ctx, Int, :id))"))
+get!(router, "/files/*", ctx -> text("serving: $(path(ctx))"))
+
+group!(router, "/api/v1") do g
+    get!(g, "/health", ctx -> json("""{"ok":true}"""))
+end
+```
+
+## Async and streaming
+
+```julia
+router = Trie()
+get!(router, "/ticks", ctx -> stream() do w
+    for i in 1:10
+        println(w, "tick ", i)
+        sleep(0.5)
+    end
+end)
+
+server = Server(; router, executor = AsyncExecutor())
+```
+
+Streaming requires `AsyncExecutor`; the guide also covers SSE, metrics,
+middleware, and per-route limits.
 
 ## Documentation
 
