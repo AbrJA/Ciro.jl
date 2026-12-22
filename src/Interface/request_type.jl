@@ -49,10 +49,11 @@ struct Request{M <: AbstractString, T <: AbstractString,
     minor_version :: UInt8
 end
 
-function _split_target(target::AbstractString)
+@inline function _split_target(target::AbstractString)
     q = findfirst('?', target)
-    q === nothing && return (target, SubString(target, 1, 0))
-    return (target[1:prevind(target, q)], target[nextind(target, q):end])
+    n = lastindex(target)
+    q === nothing && return (SubString(target, 1, n), SubString(target, 1, 0))
+    return (SubString(target, 1, prevind(target, q)), SubString(target, nextind(target, q), n))
 end
 
 function Request(raw::PicoHTTPParser.Request)

@@ -22,6 +22,16 @@ function _request_contract_tests()
         @test query(request) == "model=small"
     end
 
+    @testset "target splitting" begin
+        for (target, p, q) in (("/x", "/x", ""), ("/x?", "/x", ""), ("/x?a=1", "/x", "a=1"),
+                               ("/x?y=/z", "/x", "y=/z"))
+            req = Ciro.Request("GET", target)
+            @test req.target == target
+            @test req.path == p
+            @test req.query == q
+        end
+    end
+
     @testset "copy(ctx) materializes views" begin
         raw = Vector{UInt8}("POST /x?a=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nhi")
         request = Ciro.Request(PicoHTTPParser.parse_request(raw))
