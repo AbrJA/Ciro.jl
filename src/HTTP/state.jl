@@ -237,7 +237,9 @@ function http_stream_begin(io::AbstractIO, st::HTTPConn, stream::Stream,
                         !_has_header(stream.headers, "Content-Length") &&
                         !_has_header(stream.headers, "Transfer-Encoding")
     (st.http11 && !no_content) || (st.close_after = true)
-    st.deadline = 0.0
+    cfg = io_config(io)
+    st.deadline = cfg.stream_timeout_ms > 0 ?
+                  time() + cfg.stream_timeout_ms / 1000 : 0.0
     st.phase = :streaming
 
     out = io_acquire_buffer(io, st)
@@ -297,6 +299,9 @@ function http_stream_end(io::AbstractIO, st::HTTPConn)
             return
         end
         st.t_bytes += n
+        # Report when the terminating chunk is queued (includes framing bytes);
+        # this intentionally excludes kernel ACK latency and prevents duplicate
+        # reports if http_finalize runs afterwards.
         _telemetry_report(io, st, st.t_status, st.t_bytes)
         st.t_streaming = false
         return
@@ -351,13 +356,17 @@ function _process(io::AbstractIO, st::HTTPConn)
             return :done
         end
         st.header_len = head_length(st.hbuf)
+        if st.header_len > io_config(io).max_header_bytes
+            _respond_and_close(io, st, fail(431, "Request Header Fields Too Large"))
+            return :done
+        end
         # Method/version drive framing decisions made before dispatch
         # (per-route limits, Expect, HEAD body suppression).
         st.http11 = UInt8(minor_version(st.hbuf)) >= 1
         st.stream_head = Methods.from_string(request_method(st.hbuf, st.rbuf)) == Methods.HEAD
+        _telemetry_begin(io, st)
         _validate_request_head(io, st) || return :done
         st.route = _early_route(io, st)
-        _telemetry_begin(io, st)
         _prepare_body(io, st) || return :done
         st.phase = :body
     end
@@ -490,7 +499,13 @@ function _validate_request_head(io::AbstractIO, st::HTTPConn)::Bool
     end
     if Interface._absolute_path_start(target) != 0
         r = Interface._absolute_authority_range(target)
-        if isempty(r) || !_valid_host_value(SubString(target, first(r), last(r)))
+        authority = SubString(target, first(r), last(r))
+        if isempty(r) || !_valid_host_value(authority)
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        end
+        if host_val !== nothing &&
+           !hdr_key_eq_ci(host_val::AbstractString, String(authority))
             _respond_and_close(io, st, fail(400, "Bad Request"))
             return false
         end
@@ -564,7 +579,15 @@ function _prepare_body(io::AbstractIO, st::HTTPConn)
         end
     end
 
-    te = PicoHTTPParser.header(st.hbuf, st.rbuf, "transfer-encoding")
+    te = nothing
+    for i in 1:length(st.hbuf)
+        hdr_key_eq_ci(header_name(st.hbuf, i, st.rbuf), "transfer-encoding") || continue
+        if te !== nothing
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        end
+        te = header_value(st.hbuf, i, st.rbuf)
+    end
     cl = try
         content_length(st.hbuf, st.rbuf)
     catch err
@@ -605,13 +628,48 @@ function _prepare_body(io::AbstractIO, st::HTTPConn)
 
     # Expect: 100-continue — invite the body. Rejections above (400/413/501)
     # are final responses and deliberately skip the interim 100.
-    if st.http11 && (st.chunked || st.body_need > 0)
-        expect = PicoHTTPParser.header(st.hbuf, st.rbuf, "expect")
-        if expect !== nothing && contains_token_ci(expect, "100-continue")
+    expect = nothing
+    for i in 1:length(st.hbuf)
+        hdr_key_eq_ci(header_name(st.hbuf, i, st.rbuf), "expect") || continue
+        if expect !== nothing
+            _respond_and_close(io, st, fail(400, "Bad Request"))
+            return false
+        end
+        expect = header_value(st.hbuf, i, st.rbuf)
+    end
+    if expect !== nothing
+        if !(st.http11 && _expect_100_only(expect))
+            _respond_and_close(io, st, fail(417, "Expectation Failed"))
+            return false
+        end
+        if st.chunked || st.body_need > 0
             _queue_continue(io, st) || return false
         end
     end
     return true
+end
+
+@inline function _expect_100_only(v::AbstractString)::Bool
+    n = ncodeunits(v)
+    i = 1
+    found = false
+    while i <= n
+        while i <= n
+            c = @inbounds codeunit(v, i)
+            (c == UInt8(',') || c == UInt8(' ') || c == UInt8('\t')) || break
+            i += 1
+        end
+        i > n && break
+        start = i
+        while i <= n
+            c = @inbounds codeunit(v, i)
+            (c == UInt8(',') || c == UInt8(' ') || c == UInt8('\t')) && break
+            i += 1
+        end
+        found = true
+        _token_eq_ci(v, start, i - 1, "100-continue") || return false
+    end
+    return found
 end
 
 const _CONTINUE_BYTES = Vector{UInt8}(codeunits("HTTP/1.1 100 Continue\r\n\r\n"))
@@ -700,10 +758,8 @@ function _complete_request(io::AbstractIO, st::HTTPConn)
     st.stream_final = false
     st.stream_ack = nothing
 
-    # An async executor retains the request past this call, and the views die
-    # at the next buffer advance: hand it an owned copy (copy-on-escape).
-    io_isasync(io) && (req = copy(req))
-
+    # An async executor retains the request past this call; dispatch_async
+    # copies it before returning. Sync dispatch runs while views are valid.
     # Dispatch while the request views are still valid; a synchronous backend
     # serializes the response here, an asynchronous one only queues the job.
     st.phase = :writing
@@ -735,6 +791,7 @@ function _complete_request(io::AbstractIO, st::HTTPConn)
     st.header_len = 0
     st.body_need = 0
     st.chunked = false
+    st.bodylen = 0
 
     if deferred
         # Deferred: no read is armed and the phase deadline is disabled until
@@ -768,7 +825,8 @@ end
 function _queue_response(io::AbstractIO, st::HTTPConn, response::Response)
     out_buf = io_acquire_buffer(io, st)
     nbytes = serialize_response!(out_buf, response; close = st.close_after,
-                                 head = st.stream_head)
+                                 head = st.stream_head,
+                                 keepalive = !st.http11 && !st.close_after)
 
     if io_write(io, st, out_buf, nbytes) != 0
         http_finalize(io, st)
@@ -793,18 +851,16 @@ end
 @inline function wants_close(req::Request)::Bool
     http11_or_newer = req.minor_version >= 1
 
-    conn_val = nothing
+    found = false
+    keep_alive = false
     for (k, v) in req.headers
-        ncodeunits(k) != 10 && continue
         hdr_key_eq_ci(k, "connection") || continue
-        conn_val = v
-        break
+        found = true
+        contains_token_ci(v, "close") && return true
+        contains_token_ci(v, "keep-alive") && (keep_alive = true)
     end
-
-    conn_val === nothing && return !http11_or_newer
-    contains_token_ci(conn_val, "close") && return true
-    !http11_or_newer && !contains_token_ci(conn_val, "keep-alive") && return true
-    return false
+    found || return !http11_or_newer
+    return !http11_or_newer && !keep_alive
 end
 
 """ASCII token match for comma-separated header values (no allocations)."""
@@ -842,6 +898,3 @@ end
     end
     return false
 end
-
-# Source-level aliases while Core/tests migrate to the unprefixed names.
-const _wants_close = wants_close

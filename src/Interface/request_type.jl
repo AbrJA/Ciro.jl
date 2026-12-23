@@ -10,7 +10,8 @@ const BufferView = StringView{SubArray{UInt8,1,Vector{UInt8},Tuple{UnitRange{Int
 Lazy view of a parsed field section: `length`, iteration and indexing yield
 `name => value` pairs of views into the connection buffer, without
 materializing the list. Valid while the request is being handled (synchronous
-dispatch); `collect(req.headers)` retains an owned copy.
+dispatch); `collect(req.headers)` materializes owned `Pair{String,String}`
+pairs.
 """
 struct Headers{H,B}
     hbuf :: H
@@ -29,6 +30,15 @@ end
 function Base.iterate(h::Headers, state::Int=1)
     state > h.n && return nothing
     return (h[state], state + 1)
+end
+
+function Base.collect(h::Headers)::Vector{Pair{String,String}}
+    out = Vector{Pair{String,String}}(undef, h.n)
+    @inbounds for i in 1:h.n
+        pair = h[i]
+        out[i] = String(pair.first) => String(pair.second)
+    end
+    return out
 end
 
 """

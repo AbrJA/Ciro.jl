@@ -62,6 +62,21 @@ end
     return true
 end
 
+@inline function _parse_content_length_value(v::AbstractString)::Int
+    n = ncodeunits(v)
+    n == 0 && throw(ArgumentError("invalid Content-Length value: $(repr(v))"))
+    x = 0
+    @inbounds for i in 1:n
+        d = Int(codeunit(v, i)) - Int(UInt8('0'))
+        (0 <= d <= 9) ||
+            throw(ArgumentError("invalid Content-Length value: $(repr(v))"))
+        x > (typemax(Int) - d) ÷ 10 &&
+            throw(ArgumentError("Content-Length value out of range: $(repr(v))"))
+        x = x * 10 + d
+    end
+    return x
+end
+
 function _validate_headers(headers)
     cl_seen = false
     for (k, v) in headers
@@ -71,6 +86,7 @@ function _validate_headers(headers)
             throw(ArgumentError("invalid HTTP header value for '$k': CR/LF/NUL are not allowed"))
         if _hdr_key_eq(k, "Content-Length")
             cl_seen && throw(ArgumentError("multiple Content-Length headers are not allowed"))
+            _parse_content_length_value(v)
             cl_seen = true
         elseif _hdr_key_eq(k, "Transfer-Encoding")
             throw(ArgumentError("Transfer-Encoding is not allowed in a Response; use stream() for chunked bodies"))
@@ -80,7 +96,7 @@ function _validate_headers(headers)
 end
 
 "Byte length of a response body (`AbstractString` or byte vector)."
-@inline _body_length(body::AbstractString)::Int = sizeof(body)
+@inline _body_length(body::AbstractString)::Int = ncodeunits(body)
 @inline _body_length(body::AbstractVector{UInt8})::Int = length(body)
 
 # Response Builders
@@ -92,8 +108,26 @@ const _PLAIN_HEADERS = ("Content-Type" => "text/plain",)
 
 text(body::String; status::Int=200) = _response(status, _TEXT_HEADERS, body)
 html(body::String; status::Int=200) = _response(status, _HTML_HEADERS, body)
-json(body::String; status::Int=200) = _response(status, _JSON_HEADERS, body)
-json(body::Vector{UInt8}; status::Int=200) = _response(status, _JSON_HEADERS, body)
+
+"""
+    json(body::AbstractString; status=200)
+    json(body::AbstractVector{UInt8}; status=200)
+
+Return a JSON response with `Content-Type: application/json; charset=utf-8`.
+`body` must already be serialized JSON. Use `json(value, encoder)` or load
+JSON.jl (`using Ciro, JSON`) to serialize values automatically.
+"""
+json(body::AbstractString; status::Int=200) = _response(status, _JSON_HEADERS, body)
+json(body::AbstractVector{UInt8}; status::Int=200) = _response(status, _JSON_HEADERS, body)
+
+"""
+    json(value, encoder; status=200)
+
+Serialize `value` with `encoder` (for example `JSON.json`) and return a JSON
+response.
+"""
+json(value, encoder; status::Int=200) = json(encoder(value); status=status)
+
 redirect(url::String; status::Int=302) = Response(status, ("Location" => url,), "")
 fail(status::Int, message::String="") = _response(status, _PLAIN_HEADERS, message)
 
@@ -134,6 +168,7 @@ const STATUS = let
     v[405] = "HTTP/1.1 405 Method Not Allowed\r\n"
     v[408] = "HTTP/1.1 408 Request Timeout\r\n"
     v[413] = "HTTP/1.1 413 Content Too Large\r\n"
+    v[417] = "HTTP/1.1 417 Expectation Failed\r\n"
     v[422] = "HTTP/1.1 422 Unprocessable Entity\r\n"
     v[429] = "HTTP/1.1 429 Too Many Requests\r\n"
     v[500] = "HTTP/1.1 500 Internal Server Error\r\n"

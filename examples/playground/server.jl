@@ -139,7 +139,7 @@ end
 struct WithServiceHeader{H}
     handler :: H
 end
-function (m::WithServiceHeader)(ctx::Context)
+function (m::WithServiceHeader)(ctx::RequestContext)
     resp = m.handler(ctx)
     resp isa Response && (resp = with_header(resp, "X-Service" => SERVICE.name))
     return resp
@@ -149,7 +149,7 @@ struct RequireToken{H}
     token   :: String
     handler :: H
 end
-function (m::RequireToken)(ctx::Context)
+function (m::RequireToken)(ctx::RequestContext)
     header(ctx, "X-Admin-Token") == m.token || return fail(401, "Unauthorized")
     return m.handler(ctx)
 end
@@ -162,7 +162,7 @@ const CORS_ORIGIN = "Access-Control-Allow-Origin" => "*"
 struct WithCORS{H}
     handler :: H
 end
-function (m::WithCORS)(ctx::Context)
+function (m::WithCORS)(ctx::RequestContext)
     resp = m.handler(ctx)
     if resp isa Response
         resp = with_header(resp, CORS_ORIGIN)
@@ -173,7 +173,7 @@ function (m::WithCORS)(ctx::Context)
 end
 
 """Answer `OPTIONS` preflight for any path (admin token/DELETE need it)."""
-function cors_preflight(_::Context)
+function cors_preflight(_::RequestContext)
     return Response(204, ["Access-Control-Allow-Origin" => "*",
                           "Access-Control-Allow-Methods" =>
                               "GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS",
@@ -186,7 +186,7 @@ end
 
 const PUBLIC_DIR = joinpath(@__DIR__, "public")
 
-function serve_static(ctx::Context)
+function serve_static(ctx::RequestContext)
     target = String(path(ctx))
     rel = startswith(target, "/static/") ? target[9:end] : ""
     (isempty(rel) || startswith(rel, '/') || occursin("..", rel)) &&
@@ -290,7 +290,7 @@ function build_playground(;
     _post!("/api/v1/predict", ctx -> begin
         features = parse_features(body(ctx))
         isempty(features) && return fail(422, "Expected comma-separated features")
-        qp = queryparams(ctx)
+        qp = query_params(ctx)
         model_id = clamp(something(tryparse(Int, get(qp, "model", "1")), 1), 1, length(MODELS))
         t0 = time()
         sleep(think_s)                          # simulated inference
@@ -302,14 +302,14 @@ function build_playground(;
     end)
 
     _get!("/api/v1/echo", ctx -> begin
-        qp = queryparams(ctx)
+        qp = query_params(ctx)
         pairs = join(("\"$(json_escape(k))\":\"$(json_escape(v))\"" for (k, v) in qp), ",")
         return json("{\"path\":\"$(json_escape(String(path(ctx))))\",\"query\":{$pairs}," *
                     "\"user_agent\":\"$(json_escape(header(ctx, "User-Agent", "")))\"," *
                     "\"host\":\"$(json_escape(header(ctx, "Host", "")))\"}")
     end)
     _post!("/api/v1/upload",
-         ctx -> json("{\"received\":$(length(rawbody(ctx))),\"limit\":4096}");
+         ctx -> json("{\"received\":$(length(raw_body(ctx))),\"limit\":4096}");
          limits = RouteLimits(max_body_size = 4096))
 
     # Retention rule: copy(ctx) before handing to another task
@@ -326,7 +326,7 @@ function build_playground(;
     _get!("/api/v1/boom", _ -> error("intentional playground failure"))
 
     _get!("/api/v1/generate", ctx -> begin
-        qp = queryparams(ctx)
+        qp = query_params(ctx)
         text = generate_text(get(qp, "prompt", ""), get(qp, "style", "plain"))
         words = split(text)
         return sse() do send
@@ -338,7 +338,7 @@ function build_playground(;
         end
     end)
     _get!("/api/v1/generate.txt", ctx -> begin
-        qp = queryparams(ctx)
+        qp = query_params(ctx)
         text = generate_text(get(qp, "prompt", ""), get(qp, "style", "plain"))
         words = split(text)
         return stream(; content_type = "text/plain; charset=utf-8") do w

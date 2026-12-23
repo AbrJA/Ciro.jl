@@ -11,7 +11,9 @@ using Dates: DateFormat, format, unix2datetime
 import PicoHTTPParser
 import ..Interface
 using ..Interface
-using ..Interface: Request, Response, status, hasheader, fail, Headers, _body_length
+using ..Interface: Request, Response, status, hasheader, header, fail, Headers,
+                   _body_length, hdr_key_eq_ci, _parse_content_length_value,
+                   _validate_headers
 using PicoHTTPParser: HeaderBuffer, ChunkedDecoder, decode_chunked!,
                       parse_request_head!, head_length, request_method,
                       request_target, minor_version, header_name, header_value,

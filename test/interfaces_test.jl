@@ -5,6 +5,13 @@ using PicoHTTPParser
 
 const _status = Ciro.Interface.status
 
+mutable struct CatcherLogger <: AbstractLogger
+    messages :: Vector{Tuple{Severity,String}}
+end
+CatcherLogger() = CatcherLogger(Tuple{Severity,String}[])
+Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
+    (push!(l.messages, (level, msg)); nothing)
+
 @testset "Interface" begin
 
     @testset "Methods" begin
@@ -43,6 +50,19 @@ const _status = Ciro.Interface.status
 
         r = json("""{"ok":true}"""; status=201)
         @test r.status == 201
+
+        r = json("raw", value -> """{"encoded":true}""")
+        @test String(r.body) == """{"encoded":true}"""
+        @test any(p -> contains(p.second, "application/json"), r.headers)
+
+        err = try
+            json_body(nothing)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("JSON", err.msg)
 
         r = redirect("/login")
         @test r.status == 302
@@ -111,24 +131,24 @@ const _status = Ciro.Interface.status
         @test String(resp.body) == "Internal Server Error"
     end
 
-    @testset "Context construction" begin
+    @testset "RequestContext construction" begin
         raw = Vector{UInt8}("GET /hello?x=1 HTTP/1.1\r\nHost: localhost\r\nX-Foo: bar\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
 
-        ctx = Context(req)
+        ctx = RequestContext(req)
         @test isempty(ctx.params)
         @test ctx.request isa Request
         @test ctx.request.target == "/hello?x=1"
 
         params = [:id => "42", :name => "Julia"]
-        ctx2 = Context(req, params)
+        ctx2 = RequestContext(req, params)
         @test length(ctx2.params) == 2
     end
 
-    @testset "Context param access" begin
+    @testset "RequestContext param access" begin
         raw = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
-        ctx = Context(req, [:id => "99", :score => "3.14", :tag => "hello"])
+        ctx = RequestContext(req, [:id => "99", :score => "3.14", :tag => "hello"])
 
         @test param(ctx, :id) == "99"
         @test param(ctx, :missing) == ""
@@ -141,10 +161,10 @@ const _status = Ciro.Interface.status
         @test param(ctx, Float64, :score) == 3.14
     end
 
-    @testset "Context request utility forwarding" begin
+    @testset "RequestContext request utility forwarding" begin
         raw = Vector{UInt8}("GET /path?a=1&b=2 HTTP/1.1\r\nHost: x\r\nX-Key: val\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
-        ctx = Context(req)
+        ctx = RequestContext(req)
 
         @test header(ctx, "X-Key") == "val"
         @test header(ctx, "Missing", "def") == "def"
@@ -152,7 +172,7 @@ const _status = Ciro.Interface.status
         @test !hasheader(ctx, "Ghost")
         @test path(ctx) == "/path"
         @test query(ctx) == "a=1&b=2"
-        qp = queryparams(ctx)
+        qp = query_params(ctx)
         @test qp["a"] == "1"
         @test qp["b"] == "2"
     end
@@ -162,7 +182,7 @@ const _status = Ciro.Interface.status
             raw_local = Vector{UInt8}("POST /data HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"key\":\"val\"}")
             req_local = PicoHTTPParser.parse_request(raw_local)
             @test body(req_local) == "{\"key\":\"val\"}"
-            @test rawbody(req_local) == Vector{UInt8}("{\"key\":\"val\"}")
+            @test raw_body(req_local) == Vector{UInt8}("{\"key\":\"val\"}")
             @test content_type(req_local) == "application/json"
         end
     end
@@ -170,13 +190,13 @@ const _status = Ciro.Interface.status
     @testset "Query params - edge cases" begin
         raw = Vector{UInt8}("GET /p?flag&k=v HTTP/1.1\r\nHost: x\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
-        qp = queryparams(req)
+        qp = query_params(req)
         @test qp["flag"] == ""
         @test qp["k"] == "v"
 
         raw2 = Vector{UInt8}("GET /p? HTTP/1.1\r\nHost: x\r\n\r\n")
         req2 = PicoHTTPParser.parse_request(raw2)
-        @test queryparams(req2) == Dict{String,String}()
+        @test query_params(req2) == Dict{String,String}()
     end
 
     @testset "Methods - bitmask operations" begin
@@ -185,6 +205,8 @@ const _status = Ciro.Interface.status
         @test Methods.bitmask(Methods.PUT) == 0x04
         @test Methods.bitmask(Methods.DELETE) == 0x08
         @test Methods.bitmask(Methods.UNKNOWN) == 0x00
+        @test Methods.bitmask(UInt8(8)) == 0x00
+        @test Methods.bitmask(UInt8(255)) == 0x00
 
         mask = Methods.bitmask(Methods.GET) | Methods.bitmask(Methods.POST)
         hdr = Methods.allow_header(mask)
@@ -243,12 +265,13 @@ const _status = Ciro.Interface.status
         @test !method_not_allowed(r3)
     end
 
-    @testset "Severity enum" begin
-        @test Int(Debug) == 1
-        @test Int(Info) == 2
-        @test Int(Warn) == 3
-        @test Int(Error) == 4
-        @test Int(Fatal) == 5
+    @testset "Severity levels" begin
+        @test Severity === Base.CoreLogging.LogLevel
+        @test Debug === Base.CoreLogging.Debug
+        @test Info === Base.CoreLogging.Info
+        @test Warn === Base.CoreLogging.Warn
+        @test Error === Base.CoreLogging.Error
+        @test Fatal.level == 3000
     end
 
     @testset "Response with binary body" begin
@@ -303,8 +326,8 @@ const _status = Ciro.Interface.status
         b2 = body(req)
         @test b1 == b2 == "hello"
         @test b1 isa String
-        # rawbody returns a copy as Vector{UInt8}
-        rb = rawbody(req)
+        # raw_body returns a copy as Vector{UInt8}
+        rb = raw_body(req)
         @test rb == Vector{UInt8}("hello")
         @test rb isa Vector{UInt8}
     end
@@ -335,8 +358,8 @@ const _status = Ciro.Interface.status
         @test Methods.allow_header(0x00) == ""
     end
 
-    @testset "Severity enum ordering" begin
-        @test Int(Debug) < Int(Info) < Int(Warn) < Int(Error) < Int(Fatal)
+    @testset "Severity ordering" begin
+        @test Debug.level < Info.level < Warn.level < Error.level < Fatal.level
     end
 
     @testset "Logger severity all levels" begin
@@ -355,18 +378,39 @@ const _status = Ciro.Interface.status
         # Body must NOT contain exception message (OWASP)
         resp = intercept(catcher, ErrorException("secret token: xyz123"), nothing)
         @test !contains(String(resp.body), "xyz123")
+
+        # Optional error logging through the catcher's logger.
+        logger = CatcherLogger()
+        logging_catcher = DefaultCatcher(logger)
+        req = Request("GET", "/boom\"x")
+        resp = intercept(logging_catcher, ErrorException("secret token: xyz123"), req)
+        @test resp.status == 500
+        @test !contains(String(resp.body), "xyz123")
+        @test length(logger.messages) == 1
+        level, msg = logger.messages[1]
+        @test level == Error
+        @test occursin("Ciro handler error on GET /boom\\\"x", msg)
+        @test occursin("secret token: xyz123", msg)
+
+        # Server wires its logger into the default catcher automatically.
+        router = Trie()
+        slogger = CatcherLogger()
+        server = Server(; router, logger=slogger)
+        @test server.catcher isa DefaultCatcher{CatcherLogger}
+        @test intercept(server.catcher, ErrorException("boom"), req).status == 500
+        @test length(slogger.messages) == 1
     end
 
-    @testset "queryparams - various edge cases" begin
+    @testset "query_params - various edge cases" begin
         # Key without value (flag param)
         raw = Vector{UInt8}("GET /p?verbose HTTP/1.1\r\nHost: x\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
-        qp = queryparams(req)
+        qp = query_params(req)
         @test qp["verbose"] == ""
 
         raw2 = Vector{UInt8}("GET /p?a=1&b=2&c=3 HTTP/1.1\r\nHost: x\r\n\r\n")
         req2 = PicoHTTPParser.parse_request(raw2)
-        qp2 = queryparams(req2)
+        qp2 = query_params(req2)
         @test qp2["a"] == "1"
         @test qp2["b"] == "2"
         @test qp2["c"] == "3"
@@ -374,7 +418,7 @@ const _status = Ciro.Interface.status
         # URL-encoded values passed through as-is (no decoding in core)
         raw3 = Vector{UInt8}("GET /p?q=hello%20world HTTP/1.1\r\nHost: x\r\n\r\n")
         req3 = PicoHTTPParser.parse_request(raw3)
-        qp3 = queryparams(req3)
+        qp3 = query_params(req3)
         @test haskey(qp3, "q")
     end
 
@@ -515,7 +559,7 @@ const _status = Ciro.Interface.status
     @testset "Param with various types" begin
         raw = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
-        ctx = Context(req, [:val => "3.14", :neg => "-42", :empty => ""])
+        ctx = RequestContext(req, [:val => "3.14", :neg => "-42", :empty => ""])
 
         @test param(ctx, Float64, :val) == 3.14
         @test param(ctx, Float64, :neg) == -42.0

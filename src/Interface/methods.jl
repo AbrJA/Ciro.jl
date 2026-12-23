@@ -11,7 +11,8 @@ module Methods
     const UNKNOWN = UInt8(0)
 
     "Convert method id to its bitmask position."
-    @inline bitmask(m::UInt8)::UInt8 = m == 0 ? 0x00 : UInt8(1) << (m - 1)
+    @inline bitmask(m::UInt8)::UInt8 =
+        (m == 0x00 || m > 0x07) ? 0x00 : UInt8(1) << (m - 1)
 
     @inline function from_string(m::AbstractString)::UInt8
         len = ncodeunits(m)

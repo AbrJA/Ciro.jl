@@ -1,5 +1,8 @@
 using Test
 using Ciro
+using Ciro.Runtime: Application, AbstractTransport, TransportToken, FakeTransport,
+    dispatch, dispatch_async, handle, run_once!, serve!, enqueue!, response_for,
+    send_response!, close!, transport_state, start_transport!, stop_transport!
 using PicoHTTPParser
 
 @testset "Runtime" begin
@@ -62,7 +65,7 @@ using PicoHTTPParser
     @testset "Custom executor in runtime" begin
         struct TaggingExecutor <: AbstractExecutor end
         Ciro.Interface.execute!(::TaggingExecutor, endpoint, ctx) =
-            text("tagged:$(String(rawbody(ctx)))")
+            text("tagged:$(String(raw_body(ctx)))")
         router = Trie()
         post!(router, "/echo", _ -> text("raw"))
         app = Application(; router, executor=TaggingExecutor())
@@ -227,6 +230,13 @@ using PicoHTTPParser
                              Request("GET", "/x"), r -> put!(replies, r)) === false
         @test isready(replies)
         @test take!(replies).status == 200
+
+        @test dispatch_async(router, SyncExecutor(), DefaultCatcher(),
+                             Request("GET", "/missing"), r -> put!(replies, r)) === false
+        @test take!(replies).status == 404
+        @test dispatch_async(router, SyncExecutor(), DefaultCatcher(),
+                             Request("PUT", "/x"), r -> put!(replies, r)) === false
+        @test take!(replies).status == 405
     end
 
     @testset "AsyncExecutor" begin
@@ -254,12 +264,12 @@ using PicoHTTPParser
             @test resp.status == 200 && String(resp.body) == "slow"
             @test timedwait(() -> Ciro.Runtime.pending_count(ex) == 0, 5.0) == :ok
 
-            # Routing fallbacks also arrive through the callback.
-            dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/missing"),
-                           r -> put!(replies, r))
+            # Routing fallbacks also arrive through the callback, synchronously.
+            @test dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/missing"),
+                                 r -> put!(replies, r)) === false
             @test take!(replies).status == 404
-            dispatch_async(router, ex, DefaultCatcher(), Request("PUT", "/slow"),
-                           r -> put!(replies, r))
+            @test dispatch_async(router, ex, DefaultCatcher(), Request("PUT", "/slow"),
+                                 r -> put!(replies, r)) === false
             resp = take!(replies)
             @test resp.status == 405
             @test contains(header(resp, "Allow"), "GET")
@@ -308,25 +318,29 @@ using PicoHTTPParser
         router = Trie()
         get!(router, "/hold", _ -> (sleep(0.5); text("held")))
 
+        metrics = ServerMetrics()
         ex = AsyncExecutor(worker_threads=1, max_pending=1)
-        start_executor!(ex)
+        start_executor!(ex, metrics)
         try
             replies = Channel{Any}(4)
-            dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/hold"),
-                           r -> put!(replies, r))
+            @test dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/hold"),
+                                 r -> put!(replies, r)) === true
             @test Ciro.Runtime.pending_count(ex) == 1
+            @test metrics_snapshot(metrics).pending == 1
 
-            dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/hold"),
-                           r -> put!(replies, r))
+            @test dispatch_async(router, ex, DefaultCatcher(), Request("GET", "/hold"),
+                                 r -> put!(replies, r)) === false
             @test timedwait(() -> isready(replies), 5.0) == :ok
             shed = take!(replies)
             @test shed.status == 503
             @test header(shed, "Retry-After") == "1"
             @test Ciro.Runtime.shed_count(ex) == 1
+            @test metrics_snapshot(metrics).shed == 1
 
             @test timedwait(() -> isready(replies), 5.0) == :ok
             held = take!(replies)
             @test held.status == 200 && String(held.body) == "held"
+            @test timedwait(() -> metrics_snapshot(metrics).pending == 0, 5.0) == :ok
         finally
             stop_executor!(ex)
         end
@@ -350,6 +364,33 @@ using PicoHTTPParser
         @test timedwait(() -> isready(replies), 5.0) == :ok
         @test take!(replies).status == 200
         stop_executor!(ex)
+    end
+
+    @testset "AsyncExecutor submit race and stop drain" begin
+        ex = AsyncExecutor(worker_threads=1, max_pending=4)
+        ex.running[] = true
+        close(ex.jobs)
+        replies = Channel{Any}(1)
+        ok = Ciro.Runtime._submit_async!(ex, DefaultCatcher(), ctx -> text("x"),
+                                         RequestContext(Request("GET", "/")),
+                                         r -> put!(replies, r))
+        @test ok === false
+        @test take!(replies).status == 503
+        @test Ciro.Runtime.pending_count(ex) == 0
+        @test Ciro.Runtime.shed_count(ex) == 1
+        ex.running[] = false
+
+        ex2 = AsyncExecutor(worker_threads=1, max_pending=4)
+        ex2.running[] = true
+        replies2 = Channel{Any}(1)
+        @test Ciro.Runtime._submit_async!(ex2, DefaultCatcher(), ctx -> text("x"),
+                                          RequestContext(Request("GET", "/")),
+                                          r -> put!(replies2, r)) === true
+        @test Ciro.Runtime.pending_count(ex2) == 1
+        stop_executor!(ex2)
+        @test take!(replies2).status == 503
+        @test Ciro.Runtime.pending_count(ex2) == 0
+        @test Ciro.Runtime.shed_count(ex2) == 1
     end
 
     @testset "AsyncExecutor requires the callback path" begin

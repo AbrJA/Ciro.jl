@@ -24,35 +24,40 @@ end
 
 abstract type _Outbound end
 
-struct _Reply <: _Outbound
-    st      :: HTTPConn
+struct _Reply{S <: HTTPConn} <: _Outbound
+    st      :: S
     gen     :: UInt64
     payload :: Response
 end
 
-struct _StreamBegin <: _Outbound
-    st     :: HTTPConn
+struct _StreamBegin{S <: HTTPConn} <: _Outbound
+    st     :: S
     gen    :: UInt64
     stream :: Stream
     ack    :: Channel{Bool}
 end
 
-struct _StreamChunk <: _Outbound
-    st    :: HTTPConn
+struct _StreamChunk{S <: HTTPConn} <: _Outbound
+    st    :: S
     gen   :: UInt64
     bytes :: Vector{UInt8}
     ack   :: Channel{Bool}
 end
 
-struct _StreamEnd <: _Outbound
-    st  :: HTTPConn
+struct _StreamEnd{S <: HTTPConn} <: _Outbound
+    st  :: S
     gen :: UInt64
 end
 
-@inline function _close_ack(msg::_Outbound)
-    if msg isa _StreamBegin || msg isa _StreamChunk
-        isopen(msg.ack) && close(msg.ack)
-    end
+const _OutboundMsg{S} = Union{_Reply{S}, _StreamBegin{S}, _StreamChunk{S}, _StreamEnd{S}}
+
+@inline _close_ack(::_Outbound) = nothing
+@inline function _close_ack(msg::_StreamBegin)
+    isopen(msg.ack) && close(msg.ack)
+    return
+end
+@inline function _close_ack(msg::_StreamChunk)
+    isopen(msg.ack) && close(msg.ack)
     return
 end
 
@@ -69,24 +74,38 @@ const _SHED_503_BYTES = let
     buf
 end
 
+@inline function _telemetry_connection!(io::AbstractIO, delta::Int)
+    t = io_telemetry(io)
+    telemetry_active(t) || return
+    telemetry_connection!(t, delta)
+    return
+end
+
 @inline function _report_shed(io::AbstractIO)
     t = io_telemetry(io)
     telemetry_active(t) || return
+    telemetry_shed!(t)
     telemetry_response!(t, Methods.UNKNOWN, "", 503, length(_SHED_503_BYTES), 0.0)
     return
 end
 
 """
-    _run_stream(outbound, st, gen, stream)
+    _run_stream(outbound, st, gen, stream, is_head)
 
 Run a stream body on this worker thread, marshalling the head and every chunk
 to the event loop and blocking for each flush (backpressure). Returns when the
 body ends or the connection is gone; the event loop fails the handshake by
-closing `ack`.
+closing `ack`. `is_head` is captured on the event-loop thread so the worker
+never reads connection state cross-thread.
 """
-function _run_stream(outbound::Channel, st::HTTPConn, gen::UInt64, stream::Stream)
+function _run_stream(outbound::Channel, st::S, gen::UInt64, stream::Stream,
+                     is_head::Bool) where {S <: HTTPConn}
     ack = Channel{Bool}(1)
-    put!(outbound, _StreamBegin(st, gen, stream, ack))
+    try
+        put!(outbound, _StreamBegin(st, gen, stream, ack))
+    catch
+        return
+    end
     started = try
         take!(ack)
     catch
@@ -94,7 +113,7 @@ function _run_stream(outbound::Channel, st::HTTPConn, gen::UInt64, stream::Strea
     end
     started || return
 
-    if st.stream_head
+    if is_head
         # HEAD: the head was sent without body framing; never run the body
         # (an SSE body would otherwise run forever discarding chunks).
         try
@@ -152,18 +171,23 @@ mutable struct UringIO{S <: Server} <: AbstractIO
     free      :: Vector{HTTPConn{Connection}}
     last_sweep:: Float64
     stop_time :: Float64
-    replies   :: Channel{_Outbound}
+    replies   :: Channel{_OutboundMsg{HTTPConn{Connection}}}
+    accept_conn :: Union{Nothing, Connection}
+    accept_armed :: Bool
+    accept_backoff_until :: Float64
 end
 
 function UringIO(server::S, engine::Engine) where {S <: Server}
     cfg = HTTPConfig(server.config.max_header_bytes, server.config.max_body_size,
                      server.config.header_timeout_ms, server.config.body_timeout_ms,
-                     server.config.idle_timeout_ms)
+                     server.config.idle_timeout_ms, server.config.max_headers,
+                     server.config.stream_timeout_ms)
     return UringIO{S}(server, engine, ConnectionPool(), BufferPool(), cfg,
                       Dict{Ptr{Cvoid}, HTTPConn{Connection}}(),
                       Dict{Ptr{Cvoid}, ConnEntry}(),
                       HTTPConn{Connection}[], 0.0, 0.0,
-                      Channel{_Outbound}(Inf))
+                      Channel{_OutboundMsg{HTTPConn{Connection}}}(Inf),
+                      nothing, false, 0.0)
 end
 
 # AbstractIO implementation
@@ -235,6 +259,7 @@ function io_release(io::UringIO, st::HTTPConn)
     delete!(io.states, st.handle.ptr)
     release!(io.conn_pool, st.handle)
     Threads.atomic_sub!(io.server.runtime.conn_count, 1)
+    _telemetry_connection!(io, -1)
     if length(io.free) < _MAX_POOLED_STATES
         _shrink_buffers!(st)
         push!(io.free, st)
@@ -271,14 +296,18 @@ io_route(io::UringIO, method::UInt8, path::AbstractString, captures) =
 """Async handlers run away from this thread; their responses and stream chunks
 are posted to `io.replies` and delivered from `_worker_tick!`
 (generation-checked, so messages for a recycled connection are dropped)."""
-function io_dispatch_async(io::UringIO, st::HTTPConn, req::Request)::Bool
+function io_dispatch_async(io::UringIO, st::HTTPConn{Connection}, req::Request)::Bool
     if isasync(io.server.executor)
         gen = st.gen
+        is_head = st.stream_head
         reply = payload -> begin
             if payload isa Stream
-                _run_stream(io.replies, st, gen, payload)
+                _run_stream(io.replies, st, gen, payload, is_head)
             else
-                put!(io.replies, _Reply(st, gen, payload))
+                try
+                    put!(io.replies, _Reply(st, gen, payload))
+                catch
+                end
             end
         end
         dispatch_async(io.server.router, io.server.executor, _catcher(io),
@@ -324,8 +353,10 @@ function _start_uring_workers(server::Server, queue_depth::Int, nworkers::Int)
         log!(server.logger, Info, "[Thread $tid] io_uring engine ready")
         io = UringIO(server, engine)
         accept_conn = create_connection()
+        io.accept_conn = accept_conn
         status = queue_multishot_accept!(engine, accept_conn)
         status != 0 && error("[Thread $tid] failed to arm multishot accept")
+        io.accept_armed = true
 
         handler = event -> _handle_event(io, event, accept_conn)
         tick = () -> _worker_tick!(io)
@@ -344,8 +375,16 @@ end
     res = event.result
 
     if conn == accept_conn
-        res < 0 && return
+        if res < 0
+            io.accept_armed = false
+            io.accept_backoff_until = time() + 0.05
+            return
+        end
         _on_accept(io, Cint(res))
+        if (event.flags & _CQE_F_MORE) == 0
+            io.accept_armed = false
+            io.accept_backoff_until = time()
+        end
         return
     end
 
@@ -373,6 +412,20 @@ end
 end
 
 const _MSG_NOSIGNAL = Cint(0x4000)   # Linux
+const _CQE_F_MORE = UInt32(2)        # IORING_CQE_F_MORE
+
+function _rearm_accept!(io::UringIO)
+    if !io.accept_armed && io.accept_conn !== nothing &&
+       io.server.runtime.running[] && time() >= io.accept_backoff_until
+        conn = io.accept_conn::Connection
+        if queue_multishot_accept!(io.engine, conn) == 0
+            io.accept_armed = true
+        else
+            io.accept_backoff_until = time() + 0.05
+        end
+    end
+    return
+end
 
 """Answer an over-limit connection with 503 + Retry-After, then close it."""
 function _shed_connection(io::UringIO, client_fd::Cint)
@@ -392,9 +445,10 @@ function _on_accept(io::UringIO, client_fd::Cint)
         _shed_connection(io, client_fd)
         return
     end
+    _telemetry_connection!(io, 1)
 
     c = acquire!(io.conn_pool)
-    st = isempty(io.free) ? HTTPConn(c) : pop!(io.free)
+    st = isempty(io.free) ? HTTPConn(c; max_headers=io.cfg.max_headers) : pop!(io.free)
     st.handle = c
     http_reset!(st)
     st.deadline = time() + io.cfg.header_timeout_ms / 1000
@@ -413,6 +467,7 @@ end
 
 """Reply delivery, connection draining and deadline sweep, once per tick."""
 function _worker_tick!(io::UringIO)
+    _rearm_accept!(io)
     _drain_replies!(io)
     if !io.server.runtime.running[]
         io.stop_time == 0.0 && (io.stop_time = time())

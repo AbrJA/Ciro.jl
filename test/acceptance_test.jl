@@ -10,6 +10,16 @@ using Test
 using Ciro
 using Sockets
 
+mutable struct AcceptanceLogger <: AbstractLogger
+    messages :: Vector{Tuple{Severity,String}}
+    lock     :: ReentrantLock
+end
+AcceptanceLogger() = AcceptanceLogger(Tuple{Severity,String}[], ReentrantLock())
+Ciro.Interface.log!(l::AcceptanceLogger, level::Severity, msg::String) =
+    (lock(l.lock) do
+        push!(l.messages, (level, msg))
+    end; nothing)
+
 const _LIB_OK = Sys.islinux() && isfile(Ciro.Backend._LIB)
 
 if !_LIB_OK
@@ -271,6 +281,34 @@ post!(router, "/big", ctx -> text(body(ctx)); limits=RouteLimits(max_body_size=1
 post!(router, "/quick", ctx -> text(body(ctx)); limits=RouteLimits(body_timeout_ms=150))
 post!(router, "/tiny/:name", ctx -> text(body(ctx)); limits=RouteLimits(max_body_size=4))
 post!(router, "/tinyfile/*", ctx -> text("wild"); limits=RouteLimits(max_body_size=4))
+post!(router, "/form", ctx -> begin
+    pairs = try
+        parse_urlencoded(ctx)
+    catch
+        return fail(400, "bad form")
+    end
+    return text(join([string(k, "=", v) for (k, v) in pairs], ","))
+end)
+post!(router, "/upload", ctx -> begin
+    form = try
+        parse_multipart(ctx)
+    catch
+        return fail(400, "bad multipart")
+    end
+    files = multipart_parts(form, "file")
+    length(files) == 1 || return fail(400, "expected one file")
+    f = files[1]
+    f.filename === nothing && return fail(400, "missing filename")
+    return text(string(f.name, "|", f.filename, "|", f.content_type, "|", length(f.data)))
+end)
+post!(router, "/upload-small", ctx -> begin
+    form = try
+        parse_multipart(ctx; max_part_size=8)
+    catch
+        return fail(413, "part too large")
+    end
+    return text(string(join([length(p.data) for p in form.parts], ",")))
+end)
 start!(Server(; router, port=PORT EXTRA); nworkers=2)
 """
 
@@ -329,6 +367,12 @@ end
                 r = roundtrip(port, "GET http://example.com/hello?x=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
                 @test startswith(r, "HTTP/1.1 200")
                 @test occursin("hello", r)
+                @test startswith(roundtrip(port,
+                    "GET http://example.com/hello HTTP/1.1\r\nHost: other\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 400")
+                @test startswith(roundtrip(port,
+                    "GET http://example.com/hello HTTP/1.1\r\nHost: EXAMPLE.COM\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 200")
 
                 # fragments are not allowed in request-target
                 @test startswith(roundtrip(port, "GET /hello#frag HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
@@ -356,6 +400,10 @@ end
                     "HTTP/1.1 400")
                 @test startswith(roundtrip(port,
                     "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 400")
+                @test startswith(roundtrip(port,
+                    "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n" *
+                    "Transfer-Encoding: gzip\r\nConnection: close\r\n\r\n0\r\n\r\n"),
                     "HTTP/1.1 400")
 
                 # no-content statuses and HEAD (RFC 9110 §6.4.1, §8.6, §9.3.2)
@@ -389,6 +437,100 @@ end
                 finally
                     _close(c)
                 end
+
+                # HTTP/1.0 keep-alive is signaled in the response.
+                c10 = TestClient(port)
+                try
+                    _send(c10, "GET /hello HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+                    r10 = read_response(c10)
+                    @test startswith(r10, "HTTP/1.1 200")
+                    @test occursin("Connection: keep-alive", r10)
+                    _send(c10, "GET /hello HTTP/1.0\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    @test startswith(read_response(c10), "HTTP/1.1 200")
+                finally
+                    _close(c10)
+                end
+            end
+
+            @testset "forms and multipart upload" begin
+                # application/x-www-form-urlencoded (decoded, duplicates preserved)
+                form_body = "a=1&b=hello+world&a=2"
+                r = roundtrip(port,
+                    "POST /form HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: application/x-www-form-urlencoded\r\n" *
+                    "Content-Length: $(ncodeunits(form_body))\r\nConnection: close\r\n\r\n" * form_body)
+                @test startswith(r, "HTTP/1.1 200")
+                @test endswith(r, "a=1,b=hello world,a=2")
+
+                # multipart/form-data with a single binary-safe file part
+                mpbody = "--B\r\n" *
+                         "Content-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n" *
+                         "Content-Type: application/octet-stream\r\n\r\n" *
+                         "he\0llo\r\n--B--\r\n"
+                r = roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(mpbody))\r\nConnection: close\r\n\r\n" * mpbody)
+                @test startswith(r, "HTTP/1.1 200")
+                @test endswith(r, "file|a.bin|application/octet-stream|6")
+
+                # same upload framed with chunked transfer-encoding
+                chunk = string(ncodeunits(mpbody), base=16) * "\r\n" * mpbody * "\r\n0\r\n\r\n"
+                r = roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n" * chunk)
+                @test startswith(r, "HTTP/1.1 200")
+                @test endswith(r, "file|a.bin|application/octet-stream|6")
+
+                # filename="" (unselected file input) has no file
+                empty_name = "--B\r\n" *
+                             "Content-Disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\n" *
+                             "\r\n--B--\r\n"
+                @test startswith(roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(empty_name))\r\nConnection: close\r\n\r\n" * empty_name),
+                    "HTTP/1.1 400")
+
+                # duplicate file parts are preserved by the parser and rejected
+                dup = "--B\r\n" *
+                      "Content-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n" *
+                      "x\r\n--B\r\n" *
+                      "Content-Disposition: form-data; name=\"file\"; filename=\"b\"\r\n\r\n" *
+                      "y\r\n--B--\r\n"
+                @test startswith(roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(dup))\r\nConnection: close\r\n\r\n" * dup),
+                    "HTTP/1.1 400")
+
+                # malformed multipart and missing boundary
+                bad = "--B\r\nnope"
+                @test startswith(roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(bad))\r\nConnection: close\r\n\r\n" * bad),
+                    "HTTP/1.1 400")
+                @test startswith(roundtrip(port,
+                    "POST /upload HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data\r\n" *
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 400")
+
+                # per-part size limit
+                small = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n12345\r\n--B--\r\n"
+                r = roundtrip(port,
+                    "POST /upload-small HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(small))\r\nConnection: close\r\n\r\n" * small)
+                @test startswith(r, "HTTP/1.1 200") && endswith(r, "5")
+                big = replace(small, "12345" => "123456789")
+                @test startswith(roundtrip(port,
+                    "POST /upload-small HTTP/1.1\r\nHost: x\r\n" *
+                    "Content-Type: multipart/form-data; boundary=B\r\n" *
+                    "Content-Length: $(ncodeunits(big))\r\nConnection: close\r\n\r\n" * big),
+                    "HTTP/1.1 413")
             end
 
             @testset "complete POST in one segment" begin
@@ -486,6 +628,15 @@ end
             end
 
             @testset "Expect: 100-continue" begin
+                @test startswith(roundtrip(port,
+                    "POST /echo HTTP/1.1\r\nHost: x\r\nExpect: something-else\r\n" *
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 417")
+                @test startswith(roundtrip(port,
+                    "POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue, foo\r\n" *
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 417")
+
                 # Content-Length body: the client waits for the interim 100.
                 c = TestClient(port; timeout=10.0)
                 try
@@ -597,6 +748,10 @@ end
                         finally
                             _close(c)
                         end
+                        @test startswith(roundtrip(limited_port,
+                            "GET / HTTP/1.1\r\nHost: x\r\nX-Big: " * "a"^2000 *
+                            "\r\n\r\n"; timeout=5.0),
+                            "HTTP/1.1 431")
                     end
 
                     @testset "413 body limit" begin
@@ -710,6 +865,22 @@ end
                     end
                 finally
                     _kill_server(limited)
+                end
+            end
+
+            @testset "max_headers limit" begin
+                mh_port = port + 14
+                mh = _start_server(mh_port; extra=", max_headers=4")
+                try
+                    _wait_ready(mh_port)
+                    @test startswith(roundtrip(mh_port,
+                        "GET /hello HTTP/1.1\r\nHost: x\r\nA: 1\r\nB: 2\r\nConnection: close\r\n\r\n"),
+                        "HTTP/1.1 200")
+                    @test startswith(roundtrip(mh_port,
+                        "GET /hello HTTP/1.1\r\nHost: x\r\nA: 1\r\nB: 2\r\nC: 3\r\nConnection: close\r\n\r\n"),
+                        "HTTP/1.1 400")
+                finally
+                    _kill_server(mh)
                 end
             end
 
@@ -974,6 +1145,34 @@ end
                 end
             end
 
+            @testset "stream timeout (both backends)" begin
+                for backend in (:uring, :sockets)
+                    st_port = port + (backend === :uring ? 15 : 16)
+                    stp = _start_server(st_port; threads=4,
+                        extra=", stream_timeout_ms=150, backend=:$backend, " *
+                              "executor=AsyncExecutor(worker_threads=1, max_pending=8)")
+                    try
+                        _wait_ready(st_port)
+                        c = TestClient(st_port; timeout=10.0)
+                        try
+                            t0 = time()
+                            _send(c, "GET /forever HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                            head = String(copy(_recv_until_headers(c)))
+                            @test startswith(head, "HTTP/1.1 200")
+                            while !isempty(_recv(c, 4096))
+                            end
+                            elapsed = time() - t0
+                            @test elapsed >= 0.05
+                            @test elapsed < 5.0
+                        finally
+                            _close(c)
+                        end
+                    finally
+                        _kill_server(stp)
+                    end
+                end
+            end
+
             @testset "telemetry (in-process sockets)" begin
                 metrics = ServerMetrics()
                 mport = port + 8
@@ -1076,6 +1275,70 @@ end
                     stop!(aserver)
                     timedwait(() -> istaskdone(atask), 5.0)
                 end
+            end
+
+            @testset "lifecycle hooks, status, and metrics (in-process sockets)" begin
+                hport = port + 17
+                events = String[]
+                logger = AcceptanceLogger()
+                metrics = ServerMetrics()
+                hrouter = Trie()
+                get!(hrouter, "/hello", _ -> text("hello"))
+                get!(hrouter, "/boom", _ -> error("kaboom"))
+                get!(hrouter, "/slow", _ -> (sleep(0.3); text("slow")))
+                hserver = Server(; router=hrouter, port=hport, backend=:sockets,
+                                 logger=logger, telemetry=metrics,
+                                 executor=AsyncExecutor(worker_threads=1, max_pending=1),
+                                 on_start = s -> push!(events, "start:$(isrunning(s))"),
+                                 on_stop = s -> push!(events, "stop:$(isrunning(s))"))
+                htask = Threads.@spawn start!(hserver; nworkers=1)
+                try
+                    _wait_ready(hport)
+                    @test timedwait(() -> isrunning(hserver), 5.0) == :ok
+                    @test server_status(hserver).running
+                    @test startswith(_julia_request(hport,
+                        "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                        "HTTP/1.1 200")
+                    @test startswith(_julia_request(hport,
+                        "GET /boom HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                        "HTTP/1.1 500")
+                    @test timedwait(() -> length(logger.messages) >= 1, 5.0) == :ok
+                    @test any(m -> m[1] == Error &&
+                                   occursin("Ciro handler error on GET /boom", m[2]),
+                              logger.messages)
+                    @test timedwait(() -> metrics_snapshot(metrics).responses >= 2, 5.0) == :ok
+                    @test timedwait(() ->
+                        metrics_snapshot(metrics).active_connections == 0, 5.0) == :ok
+
+                    # pending gauge and shed counter from the async executor
+                    t1 = @async _julia_request(hport,
+                        "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+                        full=true)
+                    @test timedwait(() ->
+                        metrics_snapshot(metrics).pending == 1, 5.0) == :ok
+                    t2 = @async _julia_request(hport,
+                        "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+                        full=true)
+                    r1 = fetch(t1)
+                    r2 = fetch(t2)
+                    codes = sort([parse(Int, split(r, " ")[2]) for r in (r1, r2)])
+                    @test codes == [200, 503]
+                    @test timedwait(() ->
+                        metrics_snapshot(metrics).shed >= 1, 5.0) == :ok
+                    @test timedwait(() ->
+                        metrics_snapshot(metrics).pending == 0, 5.0) == :ok
+                    st = server_status(hserver)
+                    @test st.pending == 0
+                    @test st.shed == 1
+                    @test st.max_connections == 1024
+                finally
+                    stop!(hserver)
+                    timedwait(() -> istaskdone(htask), 5.0)
+                end
+                @test !isrunning(hserver)
+                @test events == ["start:true", "stop:false"]
+                @test !server_status(hserver).running
+                @test server_status(hserver).connections == 0
             end
 
             @testset "async executor with nworkers == nthreads" begin

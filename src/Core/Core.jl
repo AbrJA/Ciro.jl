@@ -10,10 +10,10 @@ HTTP server engine. Provides:
 module Core
 
 using ..Interface
-using ..Interface: Request, RequestContext, Response, Context, RouteResult, matched, not_found, method_not_allowed, log!, execute!, freeze!
+using ..Interface: Request, RequestContext, Response, RouteResult, matched, not_found, method_not_allowed, log!, execute!, freeze!, _escape_log_field
 import ..Interface: stop!, _TelemetryCatcher
 using ..Backend
-using ..Runtime: dispatch, dispatch_async
+using ..Runtime: dispatch, dispatch_async, pending_count, shed_count
 using ..HTTP
 import ..HTTP: io_config, io_running, io_read, io_acquire_buffer, io_write,
                io_on_write, io_shutdown, io_close, io_release, io_dispatch,
@@ -21,7 +21,7 @@ import ..HTTP: io_config, io_running, io_read, io_acquire_buffer, io_write,
 using ..HTTP: HTTPConfig, HTTPConn, http_reset!, http_on_read, http_on_write,
               http_retire, http_finalize, http_expired,
               http_deliver_response, http_stream_begin, http_stream_chunk,
-              http_stream_end, _wants_close, serialize_response!, _http_date
+              http_stream_end, serialize_response!, _http_date
 import PicoHTTPParser
 using Sockets
 using Base.Threads: @threads, nthreads
@@ -30,6 +30,6 @@ include("server.jl")
 include("worker.jl")
 include("sockets.jl")
 
-export Server, start!, stop!
+export Server, start!, stop!, server_status, isrunning
 
 end # module Core

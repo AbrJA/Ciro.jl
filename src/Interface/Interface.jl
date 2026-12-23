@@ -21,5 +21,6 @@ include("stream.jl")
 include("types.jl")
 include("telemetry.jl")
 include("request.jl")
+include("multipart.jl")
 
 end # module Interface

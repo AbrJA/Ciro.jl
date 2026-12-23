@@ -41,9 +41,9 @@ mutable struct HTTPConn{H}
     t_streaming    :: Bool        # telemetry: an unfinished stream is open
 end
 
-HTTPConn(handle::H) where {H} =
+HTTPConn(handle::H; max_headers::Int=64) where {H} =
     HTTPConn{H}(handle, Vector{UInt8}(undef, 0), 0, 0,
-                HeaderBuffer(64), ChunkedDecoder(), Vector{UInt8}(undef, 0), 0, 0,
+                HeaderBuffer(max_headers), ChunkedDecoder(), Vector{UInt8}(undef, 0), 0, 0,
                 Vector{UInt8}(undef, 0), 0, Vector{UInt8}(undef, 0), 0,
                 :headers, 0, 0, false, false, 0.0, :none, false, 0,
                 false, false, false, false, nothing,

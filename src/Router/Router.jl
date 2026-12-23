@@ -3,9 +3,10 @@ module Router
 using ..Interface
 using ..Interface: Request, Response, Methods, AbstractRouter, RouteResult,
                    route!, Endpoint, matched, not_found,
-                   method_not_allowed, text, fail, _body_length
+                   method_not_allowed, text, fail, _body_length, _span_view,
+                   hdr_key_eq_ci
 
-export Trie, get!, post!, put!, delete!, patch!, head!, options!, group!, freeze!
+export Trie, post!, patch!, head!, options!, group!, freeze!
 
 import Base: get!, put!, delete!
 
@@ -28,7 +29,7 @@ end
     spec.type === :String && return true
     spec.type === :Int && return _is_integer(value)
     spec.type === :Float64 && return _is_number(value)
-    spec.type === :UUID && return ncodeunits(value) == 36
+    spec.type === :UUID && return _is_uuid(value)
     return true
 end
 
@@ -44,16 +45,60 @@ end
 end
 
 @inline function _is_number(s::AbstractString)::Bool
-    isempty(s) && return false
-    dot_seen = false
-    start = @inbounds(codeunit(s, 1)) == UInt8('-') ? 2 : 1
-    start > ncodeunits(s) && return false
-    for i in start:ncodeunits(s)
+    n = ncodeunits(s)
+    n == 0 && return false
+    i = 1
+    if @inbounds(codeunit(s, i)) == UInt8('-')
+        i += 1
+        i > n && return false
+    end
+    digits = 0
+    while i <= n
         b = @inbounds codeunit(s, i)
-        if b == UInt8('.')
-            dot_seen && return false
-            dot_seen = true
-        elseif b < UInt8('0') || b > UInt8('9')
+        (UInt8('0') <= b <= UInt8('9')) || break
+        digits += 1
+        i += 1
+    end
+    if i <= n && @inbounds(codeunit(s, i)) == UInt8('.')
+        i += 1
+        while i <= n
+            b = @inbounds codeunit(s, i)
+            (UInt8('0') <= b <= UInt8('9')) || break
+            digits += 1
+            i += 1
+        end
+    end
+    digits > 0 || return false
+    if i <= n
+        b = @inbounds codeunit(s, i)
+        if b == UInt8('e') || b == UInt8('E')
+            i += 1
+            if i <= n
+                b = @inbounds codeunit(s, i)
+                (b == UInt8('+') || b == UInt8('-')) && (i += 1)
+            end
+            expdigits = 0
+            while i <= n
+                b = @inbounds codeunit(s, i)
+                (UInt8('0') <= b <= UInt8('9')) || break
+                expdigits += 1
+                i += 1
+            end
+            expdigits > 0 || return false
+        end
+    end
+    return i > n
+end
+
+@inline function _is_uuid(s::AbstractString)::Bool
+    ncodeunits(s) == 36 || return false
+    @inbounds for i in 1:36
+        b = codeunit(s, i)
+        if i == 9 || i == 14 || i == 19 || i == 24
+            b == UInt8('-') || return false
+        elseif !((UInt8('0') <= b <= UInt8('9')) ||
+                 (UInt8('a') <= b <= UInt8('f')) ||
+                 (UInt8('A') <= b <= UInt8('F')))
             return false
         end
     end
@@ -101,6 +146,8 @@ Trie() = Trie(TrieNode(), false, ntuple(_ -> Dict{String, Any}(), 7), 0x00)
 
 function Interface.register!(trie::Trie, method::UInt8, pattern::String, handler;
                              limits::Union{Nothing,RouteLimits}=nothing)
+    _method_index(method) == 0 &&
+        throw(ArgumentError("invalid HTTP method id: $(Int(method))"))
     trie.frozen && throw(ArgumentError("cannot register routes on a frozen router"))
     endpoint = handler isa Endpoint ? handler : Endpoint(handler; limits=limits)
     segments = _split_path(pattern)
@@ -111,6 +158,14 @@ function Interface.register!(trie::Trie, method::UInt8, pattern::String, handler
             spec = _parse_param(seg)
             if node.param_child === nothing
                 node.param_child = (spec, TrieNode())
+            else
+                existing = node.param_child::Tuple{ParamSpec, TrieNode}
+                if existing[1].name != spec.name || existing[1].type != spec.type
+                    throw(ArgumentError(
+                        "conflicting parameter spec at segment " *
+                        "':$(existing[1].name)::$(existing[1].type)' vs " *
+                        "':$(spec.name)::$(spec.type)'"))
+                end
             end
             node = (node.param_child::Tuple{ParamSpec, TrieNode})[2]
         elseif seg == "*"
@@ -152,25 +207,12 @@ end
 
 function _set_content_length!(headers::Vector{Pair{String,String}}, n::Int)
     for i in eachindex(headers)
-        _hdr_key_eq_ci(headers[i].first, "Content-Length") || continue
+        hdr_key_eq_ci(headers[i].first, "Content-Length") || continue
         headers[i] = "Content-Length" => string(n)
         return
     end
     push!(headers, "Content-Length" => string(n))
     return
-end
-
-"""Zero-allocation case-insensitive ASCII comparison."""
-@inline function _hdr_key_eq_ci(a::AbstractString, b::String)::Bool
-    ncodeunits(a) != ncodeunits(b) && return false
-    for i in 1:ncodeunits(b)
-        ca = @inbounds codeunit(a, i)
-        cb = @inbounds codeunit(b, i)
-        ca_lower = (UInt8('A') <= ca <= UInt8('Z')) ? (ca | 0x20) : ca
-        cb_lower = (UInt8('A') <= cb <= UInt8('Z')) ? (cb | 0x20) : cb
-        ca_lower != cb_lower && return false
-    end
-    return true
 end
 
 function Interface.freeze!(trie::Trie)
@@ -230,13 +272,13 @@ struct _GroupProxy
     prefix :: String
 end
 
-Base.get!(g::_GroupProxy, p::String, h; limits=nothing)     = (register!(g.trie, Methods.GET, g.prefix * p, h; limits); g.trie)
-post!(g::_GroupProxy, p::String, h; limits=nothing)    = (register!(g.trie, Methods.POST, g.prefix * p, h; limits); g.trie)
-Base.put!(g::_GroupProxy, p::String, h; limits=nothing)     = (register!(g.trie, Methods.PUT, g.prefix * p, h; limits); g.trie)
-Base.delete!(g::_GroupProxy, p::String, h; limits=nothing)  = (register!(g.trie, Methods.DELETE, g.prefix * p, h; limits); g.trie)
-patch!(g::_GroupProxy, p::String, h; limits=nothing)   = (register!(g.trie, Methods.PATCH, g.prefix * p, h; limits); g.trie)
-head!(g::_GroupProxy, p::String, h; limits=nothing)    = (register!(g.trie, Methods.HEAD, g.prefix * p, h; limits); g.trie)
-options!(g::_GroupProxy, p::String, h; limits=nothing) = (register!(g.trie, Methods.OPTIONS, g.prefix * p, h; limits); g.trie)
+Base.get!(g::_GroupProxy, p::String, h; limits=nothing)     = (register!(g.trie, Methods.GET, g.prefix * p, h; limits); g)
+post!(g::_GroupProxy, p::String, h; limits=nothing)    = (register!(g.trie, Methods.POST, g.prefix * p, h; limits); g)
+Base.put!(g::_GroupProxy, p::String, h; limits=nothing)     = (register!(g.trie, Methods.PUT, g.prefix * p, h; limits); g)
+Base.delete!(g::_GroupProxy, p::String, h; limits=nothing)  = (register!(g.trie, Methods.DELETE, g.prefix * p, h; limits); g)
+patch!(g::_GroupProxy, p::String, h; limits=nothing)   = (register!(g.trie, Methods.PATCH, g.prefix * p, h; limits); g)
+head!(g::_GroupProxy, p::String, h; limits=nothing)    = (register!(g.trie, Methods.HEAD, g.prefix * p, h; limits); g)
+options!(g::_GroupProxy, p::String, h; limits=nothing) = (register!(g.trie, Methods.OPTIONS, g.prefix * p, h; limits); g)
 
 group!(f::Function, g::_GroupProxy, prefix::String) = group!(f, g.trie, g.prefix * _normalize_prefix(prefix))
 
@@ -244,8 +286,6 @@ function _normalize_prefix(prefix::String)::String
     p = startswith(prefix, '/') ? prefix : "/" * prefix
     endswith(p, '/') ? p[1:end-1] : p
 end
-
-export group!
 
 # Route Dispatch — returns RouteResult (type-stable)
 
@@ -258,9 +298,12 @@ function Interface.route!(trie::Trie, method::UInt8, path::AbstractString,
                           captures::C)::RouteResult where {C <: AbstractVector}
     empty!(captures)
 
-    if trie.frozen && (trie.smask & Methods.bitmask(method)) != 0x00
-        handler = get(@inbounds(trie.static[Int(method)]), path, nothing)
-        handler !== nothing && return RouteResult(handler, ())
+    if trie.frozen
+        i = _method_index(method)
+        if i != 0 && (trie.smask & Methods.bitmask(method)) != 0x00
+            handler = get(@inbounds(trie.static[i]), path, nothing)
+            handler !== nothing && return RouteResult(handler, ())
+        end
     end
 
     len = ncodeunits(path)
@@ -287,7 +330,7 @@ end
 # Captured values: ranges (zero-alloc scratch) or owned strings (public route).
 @inline _capture_value(::AbstractVector{Pair{Symbol,UnitRange{Int}}}, path, span) = span
 @inline _capture_value(::AbstractVector{Pair{Symbol,String}}, path, span) =
-    String(SubString(path, first(span), last(span)))
+    String(_span_view(path, span))
 
 function _match_path(node::TrieNode, path::AbstractString, pos::Int, len::Int,
                      method::UInt8, captured::C) where {C <: AbstractVector}
@@ -303,7 +346,7 @@ function _match_path(node::TrieNode, path::AbstractString, pos::Int, len::Int,
     while pos <= len && @inbounds(codeunit(path, pos)) != UInt8('/')
         pos += 1
     end
-    seg = SubString(path, seg_start, pos - 1)
+    seg = SubString(path, seg_start, prevind(path, pos))
 
     # Priority 1: exact static match (Dict lookup with SubString works via hash/isequal)
     child = get(node.children, seg, nothing)
@@ -345,7 +388,7 @@ function _find_allowed_path(node::TrieNode, path::AbstractString, pos::Int, len:
     while pos <= len && @inbounds(codeunit(path, pos)) != UInt8('/')
         pos += 1
     end
-    seg = SubString(path, seg_start, pos - 1)
+    seg = SubString(path, seg_start, prevind(path, pos))
 
     child = get(node.children, seg, nothing)
     if child !== nothing
@@ -379,7 +422,7 @@ function _split_path(path::String)::Vector{String}
         while j <= n && @inbounds(codeunit(path, j)) != UInt8('/')
             j += 1
         end
-        push!(segments, path[i:j-1])
+        push!(segments, String(SubString(path, i, prevind(path, j))))
         i = j
     end
     return segments

@@ -18,7 +18,7 @@ function _request_contract_tests()
         @test request.path == "/predict"
         @test request.query == "model=small"
         @test header(request, "content-type") == "application/octet-stream"
-        @test rawbody(request) == UInt8[0x61, 0x62, 0x63]
+        @test raw_body(request) == UInt8[0x61, 0x62, 0x63]
         @test query(request) == "model=small"
     end
 
@@ -60,6 +60,11 @@ function _request_contract_tests()
         @test String(copied.request.body) == "hi"
         @test copied.params !== context.params
         @test header(copied.request, "Host") == "h"
+
+        collected = collect(request.headers)
+        @test collected isa Vector{Pair{String,String}}
+        @test ("Host" => "h") in collected
+        @test all(p -> p.first isa String && p.second isa String, collected)
     end
 
     @testset "RequestContext contract" begin
@@ -72,7 +77,7 @@ function _request_contract_tests()
         @test param(context, :id) == "42"
         @test path(context) == "/models/42"
         @test header(context, "HOST") == "localhost"
-        @test rawbody(context) == UInt8[]
+        @test raw_body(context) == UInt8[]
     end
 end
 

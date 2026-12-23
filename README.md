@@ -1,144 +1,113 @@
-# Ciro.jl ⚡
+# Ciro.jl
 
-> **Blazing-fast HTTP/1.1 for Julia** — low-latency REST APIs and high-concurrency ML
-> model serving, with one tight request pipeline and a small, auditable native layer.
+An HTTP/1.1 server framework for Julia with two I/O backends: io_uring on
+Linux and a portable Sockets backend that runs anywhere Julia does. It is built
+for REST APIs and model serving, where handlers can be slow and responses are
+often streamed.
 
-[![Build Status](https://github.com/AbrJA/Ciro.jl/workflows/CI/badge.svg)](https://github.com/AbrJA/Ciro.jl/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](#-license)
-[![Julia 1.10+](https://img.shields.io/badge/Julia-1.10%2B-9558B2.svg)](#-requirements)
+[![Build Status](https://github.com/AbrJA/Ciro.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/AbrJA/Ciro.jl/actions/workflows/CI.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Julia 1.10+](https://img.shields.io/badge/Julia-1.10%2B-9558B2.svg)](#requirements)
 
----
+## Features
 
-## ✨ Why Ciro?
+- **Two I/O backends**: io_uring on Linux (thread-per-core) and portable
+  Sockets elsewhere; `backend=:auto` (the default) selects the best available.
+- **Zero-copy request views**: method, target, headers and body point into the
+  connection buffer.
+- **Async execution and streaming**: a bounded worker pool with `503` shedding,
+  chunked streaming, Server-Sent Events, and backpressure.
+- **HTTP/1.1 compliance and limits**: timeouts, per-route limits,
+  body/connection caps, framing validation, and safe handling of `HEAD` and
+  no-content responses.
+- **Trie router**: typed parameters, groups, and wildcards.
+- **Telemetry and graceful shutdown**: `ServerMetrics`, `AccessLog`, custom
+  telemetry, and draining.
 
-- 🚀 **io_uring backend** (Linux): thread-per-core, one ring per Julia thread,
-  `SO_REUSEPORT`, async I/O with a zero-allocation steady state.
-- 🔌 **Portable Sockets backend**: blocking sockets + per-connection tasks, no native
-  dependency — runs anywhere Julia does (`backend=:sockets`).
-- 🧠 **One pipeline**: the io_uring server and the transport-free `Application` share
-  `Runtime.dispatch`, so fakes can't drift from production.
-- 🪞 **Zero-copy request views**: method, target, headers, and body are views into the
-  connection buffer — request construction measured at **~480 B** (was ~4 KB).
-- ⏱️ **Async executor**: slow handlers (model inference, blocking I/O) run on a bounded
-  worker pool with automatic copy-on-escape and `503` shedding — the event loop never
-  blocks.
-- 🌊 **Streaming & SSE**: chunked responses and `text/event-stream` with backpressure;
-  a disconnected client releases its worker instead of leaking it.
-- 📊 **Observability**: opt-in `ServerMetrics` counters and one-line `AccessLog`, plus
-  an `AbstractTelemetry` seam for custom metrics/tracing.
-- 🛡️ **Strict framing & limits**: header/body/idle timeouts, size and connection caps;
-  obs-fold, duplicate `Content-Length`, and CL+TE are rejected; `Expect:
-  100-continue` is honored; over-limit connections get `503` + `Retry-After`;
-  header injection is impossible through `Response`.
-- 🌊 **Graceful shutdown**: `stop!` (or SIGINT) stops accepting, flushes in-flight
-  writes, closes idle connections, and drains within `shutdown_timeout`.
-- 🗺️ **Trie router** with typed params, groups, wildcards, and 405 + `Allow`.
-- 🧩 **Modular internals**: `Interface → Router → Runtime → HTTP → Backend → Core`.
+## Requirements
 
----
+- Julia 1.10 or newer.
+- For the io_uring backend: Linux with liburing and a C compiler. The Sockets
+  backend has no native dependencies and is selected automatically on Windows
+  and macOS.
 
-## 🧰 Requirements
-
-- 🟣 Julia **1.10+**
-- 🐧 For the io_uring backend: Linux **5.19+**, liburing headers, a C compiler
-- 🍎🪟 The Sockets backend needs **no native dependencies** and is selected
-  automatically on Windows/macOS (`backend=:auto`, the default)
-
-```bash
-# Ubuntu/Debian
-sudo apt install liburing-dev
-```
-
----
-
-## 📦 Installation
+## Installation
 
 ```julia
 using Pkg
 Pkg.add(url="https://github.com/AbrJA/Ciro.jl")
 ```
 
-Build the native backend (needed for `backend=:uring`; skipped on Windows/macOS,
-where `backend=:auto` uses the portable Sockets backend):
+On Linux, build the native library to enable the io_uring backend:
 
 ```bash
+sudo apt install liburing-dev   # Ubuntu/Debian
 cd lib && make
 ```
 
----
+On Windows and macOS, `backend=:auto` uses the Sockets backend and no native
+build is needed.
 
-## 🚀 Quick Start
+## Quick Start
 
 ```julia
 using Ciro
 
 router = Trie()
-get!(router, "/health",  ctx -> json("""{"status":"healthy"}"""))
+get!(router, "/health", ctx -> json("""{"status":"healthy"}"""))
 post!(router, "/predict", ctx -> json("""{"prediction":0.42}"""))
 
-# backend=:auto picks io_uring on Linux (when lib/ciro.so is built) and the
-# portable Sockets backend everywhere else (Windows, macOS, ...).
 server = Server(; router, port=8080)
 start!(server)
 ```
 
-### 📂 Examples
+## Configuration and Limits
 
-[`examples/playground`](examples/playground) is one app that exercises the
-library end to end — routing, typed params, SSE and chunked streaming, async vs
-sync executors, per-route limits, telemetry, admin — with a UI to click through
-it all (see [`examples/README.md`](examples/README.md)):
-
-```bash
-julia --project=. --threads=8 examples/playground/server.jl
-# async executor  http://localhost:8080
-# sync executor   http://localhost:8081   (same routes; shows blocking)
-```
-
----
-
-## ⚙️ Configuration & Limits
-
-Everything is validated at construction, so configuration errors are **startup errors**:
+`Server` validates its configuration at construction, so configuration errors
+show up when the server is created:
 
 ```julia
-Server(;
+router = Trie()
+server = Server(;
     router,
-    backend           = :auto,        # :auto (uring on Linux + lib, else sockets), :uring, :sockets
+    backend           = :auto,        # :auto, :uring (Linux), or :sockets
     host              = "0.0.0.0",
     port              = 8080,
     backlog           = 8192,
     max_body_size     = 1_048_576,    # bytes
     max_header_bytes  = 65_536,
+    max_headers       = 64,
     header_timeout_ms = 5_000,
     body_timeout_ms   = 30_000,
     idle_timeout_ms   = 60_000,
+    stream_timeout_ms = 0,            # max stream duration; 0 disables
     max_connections   = 1024,
     shutdown_timeout  = 5.0,          # seconds
 )
 ```
 
-### 🎯 Per-Route Limits
+### Per-route limits
 
-Override the body size or body timeout for individual routes. Body limits are
-enforced from the framing headers — before the body is read — so an oversized
+Body size and body timeout can be overridden for a single route. Body limits
+are checked from the framing headers before the body is read, so an oversized
 upload is rejected with `413` immediately:
 
 ```julia
+router = Trie()
+upload_handler = ctx -> text("uploaded")
+report_handler = ctx -> text("report")
+
 post!(router, "/upload", upload_handler; limits=RouteLimits(max_body_size=8_000_000))
-get!(router,  "/report", report_handler; limits=RouteLimits(body_timeout_ms=120_000))
+get!(router, "/report", report_handler; limits=RouteLimits(body_timeout_ms=120_000))
 ```
 
 Routes without limits inherit the server configuration; `-1` means inherit.
 
----
-
-## 📚 API Highlights
-
-### 🛣️ Routing
+## Routing
 
 ```julia
 router = Trie()
+handler = ctx -> text("ok")
 
 get!(router,     "/path", handler)
 post!(router,    "/path", handler)
@@ -149,73 +118,123 @@ head!(router,    "/path", handler)
 options!(router, "/path", handler)
 ```
 
-### 🧩 Typed Params, Wildcards & Groups
+### Typed parameters, wildcards and groups
 
 ```julia
-get!(router, "/models/:name",         ctx -> text(param(ctx, :name)))
-get!(router, "/models/:id::Int",      ctx -> text("id=$(param(ctx, Int, :id))"))
-get!(router, "/scores/:n::Float64",   ctx -> text("n=$(param(ctx, Float64, :n))"))
-get!(router, "/files/*",              ctx -> text("serving: $(path(ctx))"))
+router = Trie()
+
+get!(router, "/models/:name",       ctx -> text(param(ctx, :name)))
+get!(router, "/users/:id::Int",     ctx -> text("id=$(param(ctx, Int, :id))"))
+get!(router, "/scores/:n::Float64", ctx -> text("n=$(param(ctx, Float64, :n))"))
+get!(router, "/files/*",            ctx -> text("serving: $(path(ctx))"))
 
 group!(router, "/api/v1") do g
-    get!(g,  "/models",       list_models)
-    post!(g, "/predict/:id",  run_prediction)
+    get!(g,  "/models",      ctx -> text("models"))
+    post!(g, "/predict/:id", ctx -> text("predicted $(param(ctx, :id))"))
 end
 ```
 
-### 🧾 Request & Response Helpers
+### Request and response helpers
 
 ```julia
-# Request
-path(ctx); query(ctx); queryparams(ctx)
-header(ctx, "Content-Type"); body(ctx); rawbody(ctx)
+router = Trie()
 
-# Response
-text("Hello"); html("<h1>Hi</h1>"); json("""{"ok":true}""")
-redirect("/login"); fail(404, "Not Found")
+get!(router, "/echo/:id::Int", ctx -> begin
+    p  = path(ctx)
+    q  = query(ctx)
+    qp = query_params(ctx)
+    pairs = query_pairs(ctx)       # decoded, duplicates preserved
+    ct = header(ctx, "Content-Type")
+    data  = body(ctx)
+    bytes = raw_body(ctx)
+    form  = parse_multipart(ctx)   # MultipartForm; parts have name/filename/data
+    fields = parse_urlencoded(ctx)
+    cookie(ctx, "session", "guest")
+    json("{\"id\":$(param(ctx, Int, :id))}")
+end)
+
+text("Hello")
+html("<h1>Hi</h1>")
+json("""{"ok":true}""")
+redirect("/login")
+fail(404, "Not Found")
+with_cookie(text("ok"), "session", "abc"; http_only=true, same_site="Lax")
+headers(text("Hello"))             # owned Vector{Pair{String,String}}
 ```
 
-### 🪞 Zero-Copy Views — the Retention Rule
+### JSON
 
-Handlers receive **views into the connection buffer**: `ctx.request.path`,
-`ctx.request.headers`, and the body are valid **only until the handler returns**,
-because the buffer is reused for the next request. Copy anything you keep:
+`json(body)` writes an already-serialized JSON `String` or `Vector{UInt8}`.
+Loading JSON.jl activates the optional extension, which adds `json(value)` for
+automatic serialization and `json_body(ctx)` for parsing:
 
 ```julia
+using Ciro, JSON
+
+router = Trie()
+get!(router, "/health", ctx -> json((status = "healthy",)))
+post!(router, "/echo", ctx -> json(json_body(ctx)))
+```
+
+Without JSON.jl, use `json("""{"ok":true}""")` directly or pass an encoder:
+`json(value, JSON.json)`.
+
+### Zero-copy views and retention
+
+Handlers receive views into the connection buffer: `ctx.request.path`,
+`ctx.request.headers` and the body are valid only until the handler returns,
+because the buffer is reused for the next request. Use `copy(ctx)` to keep a
+request past that point:
+
+```julia
+using Ciro
+
+function log_request(req)
+    @info "request" method=req.method target=req.target
+end
+
+router = Trie()
 get!(router, "/audit", ctx -> begin
-    saved = copy(ctx)          # owned request + params
-    @async process(saved)      # safe to hand to another task
+    saved = copy(ctx)           # owned request and params
+    @async log_request(saved.request)
     text("ok")
 end)
 ```
 
-> `body(ctx)` / `rawbody(ctx)` already return owned copies; retain one if the
-> request must outlive the handler.
+`body(ctx)` and `raw_body(ctx)` already return owned copies; retain one if the
+request must outlive the handler.
 
-### ⏱️ Async Handlers — Slow Work Off the Event Loop
+### Async handlers
 
-Give the server an `AsyncExecutor` and slow handlers no longer occupy a ring
-thread. Requests are copied across the worker boundary automatically, and overload
-is shed with `503 Service Unavailable` + `Retry-After`:
+With an `AsyncExecutor`, slow handlers run on a bounded worker pool instead of
+occupying the event loop. Requests are copied across the worker boundary, and
+overload is answered with `503 Service Unavailable` and `Retry-After`:
 
 ```julia
+using Ciro
+
+router = Trie()
+get!(router, "/slow", ctx -> (sleep(1); text("done")))
+
 server = Server(; router,
                 executor = AsyncExecutor(worker_threads=4, max_pending=256))
 start!(server; nworkers=2)
 ```
 
-Run Julia with more threads than event-loop workers (e.g. `julia --threads=6` for
-`nworkers=2` + `worker_threads=4`) so handlers get real parallelism. Defaults are
-safe; tune `worker_threads`/`max_pending` to your workload.
+Run Julia with more threads than event-loop workers (for example
+`julia --threads=6` for `nworkers=2` and `worker_threads=4`) so handlers can
+run in parallel.
 
-### 🌊 Streaming & Server-Sent Events
+### Streaming and Server-Sent Events
 
-Stream a body incrementally: the handler runs on an async worker and every write
-is flushed with backpressure (`close(w)` ends early; the stream ends when the body
-returns):
+A streaming body runs on an async worker; each write is flushed with
+backpressure. `close(w)` ends the response early, and the stream ends when the
+body returns:
 
 ```julia
-server = Server(; router, executor = AsyncExecutor())
+using Ciro
+
+router = Trie()
 
 get!(router, "/ticks", ctx -> stream() do w
     for i in 1:10
@@ -226,64 +245,75 @@ end)                                  # Transfer-Encoding: chunked
 
 get!(router, "/events", ctx -> sse() do send
     send("connected"; event="open")
-    while true
-        send("tick"; event="heartbeat")
+    for i in 1:3
+        send("tick $i"; event="heartbeat")
         sleep(1)
     end
 end)                                  # Content-Type: text/event-stream
+
+server = Server(; router, executor = AsyncExecutor())
 ```
 
-Streaming requires `AsyncExecutor` (a synchronous handler would block the event
-loop for the whole body). If the client disconnects, the next write throws
+Streaming requires `AsyncExecutor`; returning a `Stream` from a synchronous
+handler is a `500`. If the client disconnects, the next write throws
 `StreamClosedError` and the worker is released. Supplying a `Content-Length`
-header switches chunking off and sends bytes raw.
+header sends the body raw instead of chunked.
 
-### 📊 Metrics & Access Logs
-
-Attach an observer with `Server(; telemetry=...)`:
+### Metrics and access logs
 
 ```julia
+using Ciro
+
+router = Trie()
+get!(router, "/hello", ctx -> text("hello"))
+
 metrics = ServerMetrics()
 server = Server(; router, telemetry=metrics)
-start!(server)
-
 metrics_snapshot(metrics)
-# (requests = 12, responses = 12, status_2xx = 11, status_4xx = 1, status_5xx = 0,
-#  exceptions = 0, bytes_in = 640, bytes_out = 1740)
+# (requests = 0, responses = 0, status_1xx = 0, status_2xx = 0, status_3xx = 0,
+#  status_4xx = 0, status_5xx = 0, exceptions = 0, bytes_in = 0, bytes_out = 0)
 
-Server(; router, telemetry=AccessLog())     # one line per response to stderr
-Server(; router, telemetry=AccessLog(io))   # ... or any IO
+Server(; router, telemetry=AccessLog())        # one line per response to stderr
+Server(; router, telemetry=AccessLog(devnull)) # or any IO
 # 2026-09-26T07:13:25.123 "GET /hello?x=1" 200 123 0.532ms
 ```
 
-`AccessLog` lines include the request target, status, response bytes, and
-elapsed time (for streams: to the end of the body). Implement
+`AccessLog` lines contain the request target, status, response bytes, and
+elapsed time (for streams, until the end of the body). Implement
 `AbstractTelemetry` (`telemetry_request!`, `telemetry_response!`,
-`telemetry_read!`, `telemetry_exception!`) to feed Prometheus/OpenTelemetry.
-The default `NullTelemetry` compiles away.
+`telemetry_read!`, `telemetry_exception!`) to report to another system. The
+default `NullTelemetry` compiles away.
 
-### 🧱 Middleware Pattern (Callable Struct)
+### Middleware
+
+Middleware is a callable struct that wraps a handler:
 
 ```julia
+using Ciro
+
 struct WithAuth{H}
     handler :: H
     token   :: String
 end
 
-function (m::WithAuth)(ctx::Context)::Response
-    header(ctx, "Authorization") == "Bearer $(m.token)" || return fail(401)
+function (m::WithAuth)(ctx::RequestContext)
+    header(ctx, "Authorization") == "Bearer $(m.token)" || return fail(401, "Unauthorized")
     return m.handler(ctx)
 end
 
-get!(router, "/admin", WithAuth(admin_handler, ENV["SECRET"]))
+router = Trie()
+admin = WithAuth(ctx -> text("admin"), "secret")
+get!(router, "/admin", admin)
 ```
 
----
+`with_header(response, "X-Service" => "api")` returns a new response with an
+extra header without mutating the original; `headers` are immutable tuples on
+builder responses (`text`, `html`, `json`, `fail`, `redirect`).
 
-## 🏗️ Architecture
+## Architecture
 
 ```text
-Interface   contracts and value types (Request/Response/Context, traits)
+Interface   contracts and value types (Request, Response, RequestContext, traits)
     ↑
 Router      trie matching, params, groups, HEAD/405
     ↑
@@ -297,55 +327,31 @@ Backend     AbstractIO adapters: UringIO (io_uring) and SocketsIO
 Core        Server: config + runtime state, workers, accept, drain
 ```
 
-The HTTP layer talks to a backend **only** through the `AbstractIO` seam, and both
-adapters pass the same wire acceptance suite.
+The HTTP layer talks to a backend only through the `AbstractIO` interface, and
+both adapters run the same wire acceptance suite.
 
----
+## Status and Limitations
 
-## 🧪 Testing
+- io_uring is Linux-only and needs the native library; `backend=:auto` falls
+  back to Sockets elsewhere. The Sockets backend uses one accept loop (ignores
+  `nworkers`) and blocking writes without a send timeout.
+- SIGTERM cannot be intercepted by Julia code; stop with `stop!` or SIGINT.
+- HTTP/1.1 only; no TLS or HTTP/2 (terminate TLS at a reverse proxy).
+- Streaming and SSE require `AsyncExecutor` and hold one worker per open
+  stream. Request views are valid only during the handler; use `copy(ctx)` to
+  retain them.
+- Async handlers have no cancellation or per-handler timeout in 0.1.0:
+  `stop_executor!` drains queued jobs with `503` but does not wait for running
+  handlers, and `stream_timeout_ms` only bounds streaming responses. Enforce
+  timeouts inside handlers for external calls.
+- `Application`/`FakeTransport` is synchronous only (tests and embedded use);
+  use `Server` for `AsyncExecutor` and streaming.
 
-```bash
-(cd lib && make)   # required for the io_uring backend
-julia --project=. -e 'using Pkg; Pkg.test()'
-```
+## Documentation
 
-The suite includes **Aqua + JET** and **wire-level acceptance tests** that run
-real servers over sockets for both backends.
+See [`docs/src/index.md`](docs/src/index.md) for the full guide, architecture
+notes, testing details, and API reference.
 
----
-
-## ⚠️ Status & Limitations
-
-- 🐧 io_uring is **Linux-only**. `backend=:auto` (the default) uses io_uring on
-  Linux when `lib/ciro.so` is present and the portable Sockets backend elsewhere
-  (Windows, macOS, Linux without the native library); force one with
-  `backend=:uring` / `backend=:sockets`. The Sockets backend uses a single accept
-  loop (ignores `nworkers`), blocking writes without a send timeout, and resolves
-  IP literals or hostnames (preferring IPv4).
-- 🛑 **SIGTERM cannot be intercepted** by Julia code (the runtime swallows it). Stop with
-  `stop!` from another task, or SIGINT: systemd `KillSignal=SIGINT`, Docker
-  `docker stop --signal=SIGINT`.
-- 🌐 HTTP/1.1 only; no TLS or HTTP/2 in the core (terminate TLS at a reverse proxy).
-- 📐 Route params are **zero-allocation on the served path** (ranges into the request
-  path, resolved by `param`; `copy(ctx)` to retain). The public `route` helper still
-  returns owned strings; compiled routing is on the roadmap. Streaming/SSE requires
-  `AsyncExecutor` and occupies a worker per open stream; push-based streaming for
-  high fan-out is slated for the v2 design review (HTTP/1.1 only; no HTTP/2).
-
----
-
-## 🔌 Extensibility
-
-| Module | Role | Extension direction |
-|---|---|---|
-| `Interface` | Types and contracts | Custom `AbstractLogger` / `AbstractCatcher` / `AbstractExecutor` |
-| `Router` | Trie dispatch | Implement another `AbstractRouter` |
-| `Runtime` | Transport-free pipeline | Custom executors; embed via `Application` |
-| `HTTP` | Protocol state machine | Shared by every backend |
-| `Backend` / `Core` | I/O adapters and server wiring | Implement `AbstractIO` (kqueue, IOCP, libhv, ...) |
-
----
-
-## 📄 License
+## License
 
 MIT — see [LICENSE](LICENSE).

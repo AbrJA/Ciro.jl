@@ -41,6 +41,12 @@ end
 """Whether the native io_uring backend can be used on this platform."""
 @inline io_uring_available()::Bool = Sys.islinux() && _LIB_AVAILABLE[]
 
+"""Human-readable reason why the native io_uring library is unavailable."""
+function native_library_error()::String
+    _LIB_AVAILABLE[] && return ""
+    return "Ciro: native library not found at $_LIB. Compile with: cd lib && make"
+end
+
 include("types.jl")
 include("connection.jl")
 include("engine.jl")
@@ -94,11 +100,12 @@ export IOUringBackend, io_uring_available,
        accept_and_queue_read!, queue_write_and_close!, queue_read_reuse!,
        # Connection management
        create_connection, free_connection!,
-       configure_socket!, close_fd!, shutdown_fd!, conn_fd, conn_buffer, set_conn_fd!, set_conn_op!,
+       configure_socket!, close_fd!, shutdown_fd!, conn_fd, conn_buffer,
+       buffer_size, set_conn_fd!, set_conn_op!,
        # Pools
        acquire!, release!,
-    PendingWrites, set_pending!, pop_pending!, advance_pending!, pending_slice,
-    mark_close!, should_close!,
+       PendingWrites, set_pending!, pop_pending!, advance_pending!, pending_slice,
+       mark_close!, should_close!,
        # Event loop
        run_eventloop!, run_eventloop_threaded!
 

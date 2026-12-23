@@ -11,6 +11,9 @@ using Ciro
         @test telemetry_response!(t, Methods.GET, "/x", 200, 1, 0.0) === nothing
         @test telemetry_read!(t, 1) === nothing
         @test telemetry_exception!(t) === nothing
+        @test telemetry_connection!(t, 1) === nothing
+        @test telemetry_pending!(t, 1) === nothing
+        @test telemetry_shed!(t) === nothing
     end
 
     @testset "ServerMetrics counters" begin
@@ -25,6 +28,11 @@ using Ciro
         telemetry_response!(m, Methods.POST, "/b", 404, 20, 0.002)
         telemetry_response!(m, Methods.POST, "/b", 500, 30, 0.003)
         telemetry_exception!(m)
+        telemetry_connection!(m, 1)
+        telemetry_connection!(m, 1)
+        telemetry_connection!(m, -1)
+        telemetry_pending!(m, 1)
+        telemetry_shed!(m)
 
         s = metrics_snapshot(m)
         @test s.requests == 2
@@ -33,6 +41,9 @@ using Ciro
         @test s.status_4xx == 1 && s.status_5xx == 1
         @test s.exceptions == 1
         @test s.bytes_in == 120 && s.bytes_out == 60
+        @test s.active_connections == 1
+        @test s.pending == 1
+        @test s.shed == 1
     end
 
     @testset "AccessLog format" begin
@@ -47,6 +58,20 @@ using Ciro
 
         telemetry_response!(log, Methods.UNKNOWN, "", 400, 9, 0.0)
         @test occursin("\"UNKNOWN \" 400 9 0.0ms", String(take!(buf)))
+    end
+
+    @testset "AccessLog escapes request targets" begin
+        buf = IOBuffer()
+        log = AccessLog(buf)
+        telemetry_response!(log, Methods.GET, "/a\"b\\c\nd\te\x7f", 200, 1, 0.0)
+        out = String(take!(buf))
+        @test count(==('\n'), out) == 1
+        @test occursin("\"GET /a\\\"b\\\\c\\x0Ad\\x09e\\x7F\" 200", out)
+
+        telemetry_response!(log, Methods.GET, "/café", 200, 1, 0.0)
+        out = String(take!(buf))
+        @test occursin("\"GET /caf\\xC3\\xA9\" 200", out)
+        @test count(==('\n'), out) == 1
     end
 
     @testset "AccessLog serializes concurrent writers" begin

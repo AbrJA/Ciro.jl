@@ -112,10 +112,33 @@ const LIB_AVAILABLE = isfile(Ciro.Backend._LIB)
         ptr2, rem2 = pending_slice(pw, 999)
         @test ptr2 == C_NULL
         @test rem2 == 0
+
+        # Negative fds are rejected instead of indexing @inbounds at 0.
+        @test_throws ArgumentError set_pending!(pw, -1, buf)
+        @test_throws ArgumentError pop_pending!(pw, -1)
+        @test_throws ArgumentError advance_pending!(pw, -1, 1)
+        @test_throws ArgumentError pending_slice(pw, -1)
+        @test_throws ArgumentError mark_close!(pw, -1)
+        @test_throws ArgumentError should_close!(pw, -1)
+
+        # mark_close! growth must keep all four vectors aligned and initialized.
+        pw2 = PendingWrites(; max_fd=4)
+        mark_close!(pw2, 100)
+        set_pending!(pw2, 200, big_buf)
+        @test length(pw2.buffers) == length(pw2.lengths) ==
+              length(pw2.sent) == length(pw2.close_after)
+        @test should_close!(pw2, 100) == true
+        @test pending_slice(pw2, 100) == (C_NULL, 0)
+        @test advance_pending!(pw2, 100, 1) == (0, 1, true)
+        @test should_close!(pw2, 150) == false
+        @test pending_slice(pw2, 150) == (C_NULL, 0)
+        @test pw2.buffers[150] === nothing
+        @test pw2.lengths[150] == 0 && pw2.sent[150] == 0
     end
 
     if LIB_AVAILABLE
         @testset "Engine lifecycle" begin
+            @test buffer_size() > 0
             engine = init_engine(29001)
             @test engine !== nothing
             @test engine isa Engine

@@ -17,7 +17,11 @@ struct CompletionEvent
     conn    :: Ptr{Cvoid}   # Pointer to conn_t (opaque C struct)
     result  :: Cint         # Bytes read/written, or fd for accept, or negative errno
     op_type :: EventType    # What operation completed
+    flags   :: UInt32       # Raw io_uring CQE flags (e.g. IORING_CQE_F_MORE)
 end
+
+CompletionEvent(conn::Ptr{Cvoid}, result::Cint, op_type::EventType) =
+    CompletionEvent(conn, result, op_type, UInt32(0))
 
 """
     Engine

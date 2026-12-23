@@ -2,11 +2,13 @@
 # All tasks are `@async` (single-threaded), so the handle tables are plain
 # Dicts without locks.
 
+const _SocketsConn = HTTPConn{Sockets.TCPSocket}
+
 mutable struct SocketsEntry
     sock     :: Sockets.TCPSocket
     wrote    :: Int          # bytes of the last response written synchronously
     released :: Bool
-    reply    :: Channel{_Outbound}  # async replies/chunks; closed to wake the task
+    reply    :: Channel{_OutboundMsg{_SocketsConn}}  # async replies/chunks; closed to wake the task
     wbuf     :: Vector{UInt8}       # per-connection response scratch
 end
 
@@ -23,7 +25,8 @@ end
 function SocketsIO(server::S, listener::Sockets.TCPServer) where {S <: Server}
     cfg = HTTPConfig(server.config.max_header_bytes, server.config.max_body_size,
                      server.config.header_timeout_ms, server.config.body_timeout_ms,
-                     server.config.idle_timeout_ms)
+                     server.config.idle_timeout_ms, server.config.max_headers,
+                     server.config.stream_timeout_ms)
     return SocketsIO{S}(server, listener, cfg,
                         Dict{UInt64, HTTPConn{Sockets.TCPSocket}}(),
                         Dict{UInt64, SocketsEntry}(),
@@ -47,7 +50,8 @@ function io_write(io::SocketsIO, st::HTTPConn, buf::Vector{UInt8}, len::Int)::In
     entry = get(io.entries, objectid(st.handle), nothing)
     entry === nothing && return -1
     try
-        write(entry.sock, view(buf, 1:len))
+        written = write(entry.sock, view(buf, 1:len))
+        written == len || return -1
         flush(entry.sock)
     catch
         return -1
@@ -67,12 +71,13 @@ function _sockets_close(io::SocketsIO, st::HTTPConn)
     entry = get(io.entries, objectid(st.handle), nothing)
     entry === nothing && return
     isopen(entry.sock) && close(entry.sock)
-    # Fail queued stream handshakes so workers blocked on a flush wake up,
-    # then close the channel to wake the connection task itself.
+    # Close the channel first so late workers fail their put! instead of
+    # enqueueing into a channel nobody will drain; then fail any stream acks
+    # already buffered so blocked workers wake up.
+    isopen(entry.reply) && close(entry.reply)
     while isready(entry.reply)
         _close_ack(take!(entry.reply))
     end
-    isopen(entry.reply) && close(entry.reply)
     return
 end
 
@@ -82,6 +87,7 @@ function io_release(io::SocketsIO, st::HTTPConn)
     delete!(io.states, id)
     delete!(io.entries, id)
     Threads.atomic_sub!(io.server.runtime.conn_count, 1)
+    _telemetry_connection!(io, -1)
     if length(io.free) < _MAX_POOLED_STATES
         _shrink_buffers!(st)
         push!(io.free, st)
@@ -115,15 +121,19 @@ io_route(io::SocketsIO, method::UInt8, path::AbstractString, captures) =
 
 """Async handlers reply from another thread through the connection's channel;
 only this connection task touches `st`, so no state is shared."""
-function io_dispatch_async(io::SocketsIO, st::HTTPConn, req::Request)::Bool
+function io_dispatch_async(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket}, req::Request)::Bool
     if isasync(io.server.executor)
         entry = io.entries[objectid(st.handle)]
         gen = st.gen
+        is_head = st.stream_head
         reply = payload -> begin
             if payload isa Stream
-                _run_stream(entry.reply, st, gen, payload)
+                _run_stream(entry.reply, st, gen, payload, is_head)
             else
-                put!(entry.reply, _Reply(st, gen, payload))
+                try
+                    put!(entry.reply, _Reply(st, gen, payload))
+                catch
+                end
             end
         end
         dispatch_async(io.server.router, io.server.executor, _catcher(io),
@@ -135,7 +145,7 @@ function io_dispatch_async(io::SocketsIO, st::HTTPConn, req::Request)::Bool
 end
 
 """Handle one worker→loop message for a connection under this task's control."""
-function _sockets_deliver(io::SocketsIO, st::HTTPConn, msg::_Outbound)
+function _sockets_deliver(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket}, msg::_Outbound)
     st.gen == msg.gen || (_close_ack(msg); return)
     if msg isa _Reply
         http_deliver_response(io, st, msg.payload)
@@ -149,7 +159,8 @@ function _sockets_deliver(io::SocketsIO, st::HTTPConn, msg::_Outbound)
     return
 end
 
-function _sockets_connection(io::SocketsIO, st::HTTPConn, entry::SocketsEntry)
+function _sockets_connection(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket},
+                             entry::SocketsEntry)
     id = objectid(st.handle)
     try
         while !st.retired && io.server.runtime.running[]
@@ -185,7 +196,11 @@ function _sockets_connection(io::SocketsIO, st::HTTPConn, entry::SocketsEntry)
                 http_on_write(io, st, n)
             end
         end
-    catch
+    catch err
+        if io.server.runtime.running[]
+            log!(io.server.logger, Warn,
+                 "sockets connection error: $(sprint(showerror, err))")
+        end
     finally
         if !entry.released && haskey(io.states, id)
             entry.released = true
@@ -217,15 +232,17 @@ function _sockets_accept_loop(io::SocketsIO)
             close(sock)
             continue
         end
+        _telemetry_connection!(io, 1)
 
-        st = isempty(io.free) ? HTTPConn(sock) : pop!(io.free)
+        st = isempty(io.free) ? HTTPConn(sock; max_headers=io.cfg.max_headers) : pop!(io.free)
         st.handle = sock
         http_reset!(st)
         st.deadline = time() + io.cfg.header_timeout_ms / 1000
         st.inflight = :read
 
         id = objectid(sock)
-        entry = SocketsEntry(sock, 0, false, Channel{_Outbound}(1), UInt8[])
+        entry = SocketsEntry(sock, 0, false,
+                             Channel{_OutboundMsg{_SocketsConn}}(1), UInt8[])
         io.states[id] = st
         io.entries[id] = entry
         @async _sockets_connection(io, st, entry)

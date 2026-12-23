@@ -3,6 +3,12 @@ using Ciro
 using PicoHTTPParser
 using Sockets
 
+struct CustomString <: AbstractString
+    data::String
+end
+Base.ncodeunits(s::CustomString) = ncodeunits(s.data)
+Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
+
 @testset "Core" begin
 
     @testset "Response serialization" begin
@@ -45,6 +51,14 @@ using Sockets
         output = String(copy(buf[1:n]))
         @test count("Content-Length", output) == 1
 
+        # Content-Length must be digits and match the body for normal responses.
+        @test_throws ArgumentError Response(200, ("Content-Length" => "abc",), "hi")
+        @test_throws ArgumentError Response(200, ("Content-Length" => "-1",), "hi")
+        resp = Response(200, ("Content-Length" => "5",), "hi")
+        @test_throws ArgumentError Ciro.Core.serialize_response!(buf, resp)
+        resp = Response(205, ("Content-Length" => "5",), "ignored")
+        @test_throws ArgumentError Ciro.Core.serialize_response!(buf, resp)
+
         # Buffer auto-resize for large response
         big_body = repeat("x", 100_000)
         resp = text(big_body)
@@ -66,6 +80,20 @@ using Sockets
         output = String(copy(buf[1:n]))
         @test endswith(output, "\r\n\r\nbody")
 
+        # Non-contiguous views and generic AbstractString bodies use safe fallbacks.
+        bytes = Vector{UInt8}(codeunits("abcdef"))
+        resp = Response(200, Pair{String,String}[], view(bytes, 1:2:6))
+        n = Ciro.Core.serialize_response!(buf, resp)
+        output = String(copy(buf[1:n]))
+        @test contains(output, "Content-Length: 3\r\n")
+        @test endswith(output, "\r\n\r\nace")
+
+        resp = Response(200, Pair{String,String}[], CustomString("héllo"))
+        n = Ciro.Core.serialize_response!(buf, resp)
+        output = String(copy(buf[1:n]))
+        @test contains(output, "Content-Length: 6\r\n")
+        @test endswith(output, "\r\n\r\nhéllo")
+
         # close=true emits one Connection: close, replacing a user Connection header.
         resp = Response(200, ("Connection" => "keep-alive", "X" => "1"), "ok")
         n = Ciro.Core.serialize_response!(buf, resp; close = true)
@@ -77,6 +105,14 @@ using Sockets
         output = String(copy(buf[1:n]))
         @test contains(output, "Connection: keep-alive\r\n")
         @test !contains(output, "Connection: close")
+
+        n = Ciro.Core.serialize_response!(buf, resp; keepalive=true)
+        output = String(copy(buf[1:n]))
+        @test count("Connection: keep-alive", output) == 1
+        resp2 = Response(200, (), "ok")
+        n = Ciro.Core.serialize_response!(buf, resp2; keepalive=true)
+        output = String(copy(buf[1:n]))
+        @test contains(output, "Connection: keep-alive\r\n")
     end
 
     @testset "Server construction" begin
@@ -92,6 +128,14 @@ using Sockets
         @test server.catcher isa DefaultCatcher
         @test server.executor isa SyncExecutor
         @test server.runtime.running[] == false
+        @test !isrunning(server)
+        @test server_status(server) == (running = false, connections = 0,
+                                       pending = 0, shed = 0, max_connections = 1024)
+        @test server.on_start === nothing && server.on_stop === nothing
+        @test_throws ArgumentError Server(; router, on_start=1)
+        @test_throws ArgumentError Server(; router, on_stop="not callable")
+        hooked = Server(; router, on_start = _ -> nothing, on_stop = _ -> nothing)
+        @test hooked.on_start isa Function && hooked.on_stop isa Function
 
         server2 = Server(; router, port=3000, host="127.0.0.1", max_body_size=5_000_000)
         @test server2.config.port == 3000
@@ -171,30 +215,30 @@ using Sockets
         # Connection: close header should trigger close
         raw_close = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         req_close = PicoHTTPParser.parse_request(raw_close)
-        @test Ciro.Core._wants_close(req_close) == true
+        @test Ciro.HTTP.wants_close(req_close) == true
 
         # No Connection header → keep alive
         raw_keep = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         req_keep = PicoHTTPParser.parse_request(raw_keep)
-        @test Ciro.Core._wants_close(req_keep) == false
+        @test Ciro.HTTP.wants_close(req_keep) == false
 
         # HTTP/1.0 defaults to close
         raw_10 = Vector{UInt8}("GET / HTTP/1.0\r\nHost: x\r\n\r\n")
         req_10 = PicoHTTPParser.parse_request(raw_10)
-        @test Ciro.Core._wants_close(req_10) == true
+        @test Ciro.HTTP.wants_close(req_10) == true
 
         # HTTP/1.0 with keep-alive token stays open
         raw_10_keep = Vector{UInt8}("GET / HTTP/1.0\r\nHost: x\r\nConnection: Keep-Alive\r\n\r\n")
         req_10_keep = PicoHTTPParser.parse_request(raw_10_keep)
-        @test Ciro.Core._wants_close(req_10_keep) == false
+        @test Ciro.HTTP.wants_close(req_10_keep) == false
 
         # Comma-separated tokens are parsed correctly
         raw_tokens = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade, close\r\n\r\n")
         req_tokens = PicoHTTPParser.parse_request(raw_tokens)
-        @test Ciro.Core._wants_close(req_tokens) == true
+        @test Ciro.HTTP.wants_close(req_tokens) == true
 
         # nothing request → close
-        @test Ciro.Core._wants_close(nothing) == true
+        @test Ciro.HTTP.wants_close(nothing) == true
     end
 
     @testset "Serialization - large response" begin
@@ -385,18 +429,18 @@ using Sockets
         @test String(resp_413.body) == "Content Too Large"
     end
 
-    @testset "_wants_close - case insensitive" begin
+    @testset "wants_close - case insensitive" begin
         raw = Vector{UInt8}("GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
         req = PicoHTTPParser.parse_request(raw)
-        @test Ciro.Core._wants_close(req) == true
+        @test Ciro.HTTP.wants_close(req) == true
 
         raw2 = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\n")
         req2 = PicoHTTPParser.parse_request(raw2)
-        @test Ciro.Core._wants_close(req2) == true
+        @test Ciro.HTTP.wants_close(req2) == true
 
         raw3 = Vector{UInt8}("GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
         req3 = PicoHTTPParser.parse_request(raw3)
-        @test Ciro.Core._wants_close(req3) == false
+        @test Ciro.HTTP.wants_close(req3) == false
     end
 
     @testset "Serialization - json bytes body" begin
@@ -461,6 +505,18 @@ using Sockets
         end
         @test Ciro.Core._resolve_listen_addr("127.0.0.1") == Sockets.IPv4("127.0.0.1")
         @test Ciro.Core._resolve_listen_addr("localhost") isa Sockets.IPAddr
+
+        server = Server(; router, port=19991, backend=:sockets)
+        @test_throws ArgumentError start!(server; nworkers=-1)
+        @test_throws ArgumentError start!(server; queue_depth=0)
+        @test_throws ArgumentError Server(; router, max_headers=0)
+        @test_throws ArgumentError Server(; router, stream_timeout_ms=-1)
+        @test Server(; router, max_headers=128).config.max_headers == 128
+        @test Server(; router, stream_timeout_ms=500).config.stream_timeout_ms == 500
+        @test length(Ciro.HTTP.HTTPConn(nothing; max_headers=128).hbuf.raw) == 128
+        server.runtime.running[] = true
+        @test_throws ArgumentError start!(server)
+        server.runtime.running[] = false
     end
 
     @testset "Host validation" begin
@@ -472,6 +528,13 @@ using Sockets
                     "host:abc", ":80", "a\nb")
             @test !Ciro.HTTP._valid_host_value(bad)
         end
+
+        req = Request("GET", "/"; headers=[
+            "Connection" => "keep-alive", "Connection" => "close"])
+        @test Ciro.HTTP.wants_close(req)
+        req2 = Request("GET", "/"; headers=[
+            "Connection" => "keep-alive", "Connection" => "upgrade"])
+        @test !Ciro.HTTP.wants_close(req2)
     end
 
     @testset "Transfer-Encoding classification" begin
@@ -529,7 +592,7 @@ using Sockets
     @testset "Dispatch with query string preservation" begin
         router = Trie()
         get!(router, "/api", ctx -> begin
-            qp = queryparams(ctx)
+            qp = query_params(ctx)
             json("{\"count\":$(length(qp))}")
         end)
 
