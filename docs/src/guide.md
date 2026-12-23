@@ -1,5 +1,10 @@
 # Guide
 
+See the [project README](https://github.com/AbrJA/Ciro.jl#readme) for
+requirements, installation, and a quick start. This guide covers configuration,
+routing, request/response helpers, streaming, observability, and lifecycle
+hooks.
+
 ## Configuration and Limits
 
 `Server` validates its configuration at construction, so configuration errors

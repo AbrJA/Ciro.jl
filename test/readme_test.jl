@@ -10,8 +10,11 @@ using Ciro
     # start! (they are exercised by the server tests).
     mod = Module(:ReadmeExamples)
     Core.eval(mod, :(using Ciro))
+    executed = 0
     for code in blocks
         (occursin("start!(", code) || occursin("Pkg.add(", code)) && continue
         Core.eval(mod, Meta.parseall(code))
+        executed += 1
     end
+    @test executed >= 1
 end
