@@ -26,6 +26,9 @@ using Ciro.Runtime: dispatch
         @test ("Cache-Control" => "no-cache") in e.headers
 
         @test_throws ArgumentError Stream(() -> nothing; headers=["X" => "a\r\nB: b"])
+        @test_throws ArgumentError Stream(() -> nothing; status=99)
+        @test_throws ArgumentError stream(() -> nothing; status=600)
+        @test_throws ArgumentError sse(() -> nothing; status=99)
         @test_throws ArgumentError Stream(() -> nothing; headers=["Content-Length" => "1",
                                                                    "Content-Length" => "2"])
         @test_throws ArgumentError Stream(() -> nothing; headers=["Transfer-Encoding" => "chunked"])

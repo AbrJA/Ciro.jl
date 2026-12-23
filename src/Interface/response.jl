@@ -13,20 +13,29 @@ whatever it receives (`String`, `SubString`, `StringView`, `Vector{UInt8}`,
 
 Header names must be RFC 9110 tokens and values must not contain CR, LF or NUL;
 violations throw `ArgumentError` at construction, which closes the header
-injection path before anything reaches the wire. Use [`with_header`](@ref) to
+injection path before anything reaches the wire. The status must be in
+`100:599` (otherwise `ArgumentError` is thrown). Use [`with_header`](@ref) to
 derive a response with an extra header without mutating the original.
 """
+@inline function _validate_status(status::Int)::Nothing
+    100 <= status <= 599 ||
+        throw(ArgumentError("response status must be in 100:599, got $status"))
+    return nothing
+end
+
 struct Response{H,B}
     status  :: Int
     headers :: H
     body    :: B
 
     function Response{H,B}(status::Int, headers, body) where {H,B}
+        _validate_status(status)
         _validate_headers(headers)
         return new{H,B}(status, headers, body)
     end
 
     function Response{H,B}(status::Int, headers, body, ::Val{:trusted}) where {H,B}
+        _validate_status(status)
         return new{H,B}(status, headers, body)
     end
 end

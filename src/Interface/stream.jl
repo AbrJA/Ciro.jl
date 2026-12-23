@@ -17,6 +17,7 @@ struct Stream{F}
     body    :: F
 
     function Stream{F}(status::Int, headers::Vector{Pair{String,String}}, body) where {F}
+        _validate_status(status)
         _validate_headers(headers)
         return new{F}(status, headers, body)
     end
