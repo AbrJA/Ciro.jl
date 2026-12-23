@@ -18,7 +18,6 @@ typedef struct {
     op_type type;
     int fd;
     char buffer[BUFFER_SIZE];
-    int flags;  // Bit flags: CLOSE=1, WS=2, TLS=4
     struct sockaddr_in addr;
     socklen_t addr_len;
 } conn_t;
@@ -50,8 +49,6 @@ char* get_conn_buffer(conn_t* conn) { return conn->buffer; }
 int get_conn_buffer_size() { return BUFFER_SIZE; }
 void set_conn_op_type(conn_t* conn, int t) { conn->type = (op_type)t; }
 void set_conn_fd(conn_t* conn, int fd) { conn->fd = fd; }
-int get_conn_flags(conn_t* conn) { return conn->flags; }
-void set_conn_flags(conn_t* conn, int flags) { conn->flags = flags; }
 
 static void set_tcp_nodelay(int fd) {
     int flag = 1;
@@ -144,37 +141,6 @@ void cleanup_engine(struct engine_state* state) {
     free(state);
 }
 
-// Get server fd for external shutdown signaling
-int get_server_fd(struct engine_state* state) {
-    return state ? state->server_fd : -1;
-}
-
-// Returns 0 on success, -1 if it could not be queued.
-int queue_accept(struct engine_state* state, conn_t* conn) {
-    struct io_uring_sqe *sqe = get_sqe_submit_retry(&state->ring);
-    if (!sqe) return -1;
-    conn->type = ACCEPT;
-    conn->addr_len = sizeof(conn->addr);
-
-    io_uring_prep_accept(sqe, state->server_fd, (struct sockaddr*)&conn->addr, &conn->addr_len, 0);
-    io_uring_sqe_set_data(sqe, conn);
-    return io_uring_submit(&state->ring) < 0 ? -1 : 0;
-}
-
-void configure_client_socket(int fd) {
-    set_tcp_nodelay(fd);
-}
-
-// Returns 0 on success, -1 if it could not be queued.
-int queue_read(struct engine_state* state, conn_t* conn) {
-    struct io_uring_sqe *sqe = get_sqe_submit_retry(&state->ring);
-    if (!sqe) return -1;
-    conn->type = READ;
-    io_uring_prep_read(sqe, conn->fd, conn->buffer, BUFFER_SIZE, 0);
-    io_uring_sqe_set_data(sqe, conn);
-    return 0;
-}
-
 // Queue a write request - ZERO COPY
 // Caller (Julia) MUST ensure data stays alive until completion!
 // Returns 0 on success, -1 if it could not be queued.
@@ -216,23 +182,6 @@ conn_t* wait_completion(struct engine_state* state, int* res, unsigned int* flag
     return conn;
 }
 
-// Fast batch drain: get up to `max` completions at once, returns count
-int drain_completions(struct engine_state* state, conn_t** conns, int* results, int max) {
-    int count = 0;
-    struct io_uring_cqe *cqe;
-
-    while (count < max) {
-        int ret = io_uring_peek_cqe(&state->ring, &cqe);
-        if (ret < 0) break;
-
-        conns[count] = (conn_t*)io_uring_cqe_get_data(cqe);
-        results[count] = cqe->res;
-        io_uring_cqe_seen(&state->ring, cqe);
-        count++;
-    }
-    return count;
-}
-
 // Returns 0 on success, -1 if it could not be queued.
 int accept_and_queue_read(struct engine_state* state, conn_t* conn, int client_fd) {
     set_tcp_nodelay(client_fd);   // must happen before first read
@@ -242,23 +191,6 @@ int accept_and_queue_read(struct engine_state* state, conn_t* conn, int client_f
     struct io_uring_sqe *sqe = get_sqe_submit_retry(&state->ring);
     if (!sqe) return -1;
     io_uring_prep_read(sqe, client_fd, conn->buffer, BUFFER_SIZE, 0);
-    io_uring_sqe_set_data(sqe, conn);
-    return 0;
-}
-
-// Returns 0 on success, -1 if it could not be queued.
-int queue_write_and_close(struct engine_state* state, conn_t* conn, const char* data, int len) {
-    struct io_uring_sqe *sqe = get_sqe_submit_retry(&state->ring);
-    if (!sqe) return -1;
-    conn->type = WRITE;
-    io_uring_prep_write(sqe, conn->fd, data, len, 0);
-    io_uring_sqe_set_data(sqe, conn);
-    // Link: next op executes only after this completes
-    sqe->flags |= IOSQE_IO_LINK;
-
-    sqe = get_sqe_submit_retry(&state->ring);
-    if (!sqe) return -1;
-    io_uring_prep_close(sqe, conn->fd);
     io_uring_sqe_set_data(sqe, conn);
     return 0;
 }

@@ -1,5 +1,10 @@
 # Guide
 
+See the [project README](https://github.com/AbrJA/Ciro.jl#readme) for
+requirements, installation, and a quick start. This guide covers configuration,
+routing, request/response helpers, streaming, observability, and lifecycle
+hooks.
+
 ## Configuration and Limits
 
 `Server` validates its configuration at construction, so configuration errors
@@ -175,8 +180,6 @@ Handlers run to completion: there is no handler cancellation or per-handler
 timeout in 0.1.0. `stop_executor!` drains queued jobs with `503` but does not
 wait for running handlers, and `stream_timeout_ms` only bounds streaming
 responses. Enforce timeouts inside handlers for external calls.
-`Application`/`FakeTransport` is synchronous only (tests and embedded use); use
-`Server` for `AsyncExecutor` and streaming.
 
 ### Streaming and Server-Sent Events
 

@@ -35,6 +35,12 @@ Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
         @test r.status == 200
         @test String(r.body) == "hello"
         @test any(p -> p.first == "Content-Type" && contains(p.second, "text/plain"), r.headers)
+        @test_throws ArgumentError Response(99, (), "")
+        @test_throws ArgumentError Response(600, (), "")
+        @test_throws ArgumentError text("x"; status=99)
+        @test_throws ArgumentError fail(600)
+        @test Response(100, (), "").status == 100
+        @test Response(599, (), "").status == 599
 
         r = text("error"; status=500)
         @test r.status == 500
@@ -305,17 +311,6 @@ Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
         @test hasheader(req, "HOST")
         @test hasheader(req, "host")
         @test !hasheader(req, "X-Missing")
-    end
-
-    @testset "AbstractBackend trait" begin
-        @test IOUringBackend <: AbstractBackend
-        backend = IOUringBackend(; queue_depth=2048, nworkers=2)
-        @test backend.queue_depth == 2048
-        @test backend.nworkers == 2
-
-        default_backend = IOUringBackend()
-        @test default_backend.queue_depth == 4096
-        @test default_backend.nworkers == Threads.nthreads()
     end
 
     @testset "body() single allocation (no redundant copy)" begin

@@ -539,7 +539,7 @@ function _sweep_expired!(io::UringIO)
     return
 end
 
-# Delegates to the single Runtime pipeline (shared with Application/FakeTransport).
+# Delegates to the single Runtime pipeline (also used directly by tests).
 
 @inline _dispatch(server::Server, req::Request)::Response =
     dispatch(server.router, server.executor, server.catcher, req)

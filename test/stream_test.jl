@@ -1,6 +1,6 @@
 using Test
 using Ciro
-using Ciro.Runtime: Application, dispatch
+using Ciro.Runtime: dispatch
 
 @testset "Streaming" begin
 
@@ -26,6 +26,9 @@ using Ciro.Runtime: Application, dispatch
         @test ("Cache-Control" => "no-cache") in e.headers
 
         @test_throws ArgumentError Stream(() -> nothing; headers=["X" => "a\r\nB: b"])
+        @test_throws ArgumentError Stream(() -> nothing; status=99)
+        @test_throws ArgumentError stream(() -> nothing; status=600)
+        @test_throws ArgumentError sse(() -> nothing; status=99)
         @test_throws ArgumentError Stream(() -> nothing; headers=["Content-Length" => "1",
                                                                    "Content-Length" => "2"])
         @test_throws ArgumentError Stream(() -> nothing; headers=["Transfer-Encoding" => "chunked"])
@@ -39,8 +42,8 @@ using Ciro.Runtime: Application, dispatch
         get!(router, "/s", _ -> stream() do w
             write(w, "x")
         end)
-        app = Application(; router)
-        @test dispatch(app, Request("GET", "/s")).status == 500
+        resp = dispatch(router, SyncExecutor(), DefaultCatcher(), Request("GET", "/s"))
+        @test resp.status == 500
     end
 
     @testset "SSE framing" begin

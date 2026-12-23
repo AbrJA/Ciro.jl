@@ -16,18 +16,16 @@
     return true
 end
 
-const _hdr_key_eq = hdr_key_eq_ci
-
 @inline function header(resp::Response, key::String, default::String="")::String
     for (k, v) in resp.headers
-        _hdr_key_eq(k, key) && return v
+        hdr_key_eq_ci(k, key) && return v
     end
     return default
 end
 
 @inline function header(req::Request, key::String, default::String="")::String
     for (k, v) in req.headers
-        _hdr_key_eq(k, key) && return String(v)
+        hdr_key_eq_ci(k, key) && return String(v)
     end
     return default
 end
@@ -37,14 +35,14 @@ end
 
 @inline function hasheader(resp::Response, key::String)::Bool
     for (k, _) in resp.headers
-        _hdr_key_eq(k, key) && return true
+        hdr_key_eq_ci(k, key) && return true
     end
     return false
 end
 
 @inline function hasheader(req::Request, key::String)::Bool
     for (k, _) in req.headers
-        _hdr_key_eq(k, key) && return true
+        hdr_key_eq_ci(k, key) && return true
     end
     return false
 end

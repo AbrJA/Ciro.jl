@@ -13,8 +13,6 @@ Design principles:
 """
 module Backend
 
-import ..Interface: AbstractBackend, start_backend!, stop_backend!
-
 # Library path (module-level const required by ccall + juliac)
 # In production this becomes Ciro_jll.libciro
 const _LIB = normpath(joinpath(@__DIR__, "..", "..", "lib", "ciro.so"))
@@ -54,12 +52,12 @@ include("pool.jl")
 include("eventloop.jl")
 
 """
-    IOUringBackend <: AbstractBackend
+    IOUringBackend
 
 Linux io_uring backend (kernel ≥ 5.19). Thread-per-core with SO_REUSEPORT.
 This is the default backend used by `Server`.
 """
-struct IOUringBackend <: AbstractBackend
+struct IOUringBackend
     queue_depth :: Int
     nworkers    :: Int
     host        :: String
@@ -82,30 +80,24 @@ function start_backend!(backend::IOUringBackend, handler_factory::F, port::Integ
                             running)
 end
 
-function stop_backend!(::IOUringBackend)
-    nothing  # Stopping is handled via the `running` atomic flag
-end
 
 # Public API
-export IOUringBackend, io_uring_available,
+export IOUringBackend, io_uring_available, start_backend!,
        Engine, Connection, ConnectionPool, BufferPool,
        EventType, ACCEPT, READ, WRITE,
        CompletionEvent,
        # Engine lifecycle
        init_engine, close_engine!,
        # Operations
-       queue_accept!, queue_multishot_accept!, queue_read!, queue_write!,
+       queue_multishot_accept!, queue_write!,
        submit!, wait_completion, poll_completion,
        # Fast-path combined operations
-       accept_and_queue_read!, queue_write_and_close!, queue_read_reuse!,
+       accept_and_queue_read!, queue_read_reuse!,
        # Connection management
        create_connection, free_connection!,
-       configure_socket!, close_fd!, shutdown_fd!, conn_fd, conn_buffer,
-       buffer_size, set_conn_fd!, set_conn_op!,
+       close_fd!, shutdown_fd!, conn_buffer, buffer_size,
        # Pools
        acquire!, release!,
-       PendingWrites, set_pending!, pop_pending!, advance_pending!, pending_slice,
-       mark_close!, should_close!,
        # Event loop
        run_eventloop!, run_eventloop_threaded!
 

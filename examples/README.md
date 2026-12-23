@@ -66,8 +66,8 @@ Open <http://localhost:8080>. Stop with **Ctrl-C** (graceful drain).
 | Graceful shutdown, backend choice | Ctrl-C; `[port] [backend]` args |
 
 Not in the UI (covered by tests): raw framing/pipelining, CRLF/CL/TE defenses,
-header/body/idle timeouts, `max_connections`, custom `AbstractRouter`/
-`AbstractBackend`, `Application`/`FakeTransport`.
+header/body/idle timeouts, `max_connections`, custom `AbstractRouter` and
+`AbstractExecutor`.
 
 ## curl cheatsheet
 

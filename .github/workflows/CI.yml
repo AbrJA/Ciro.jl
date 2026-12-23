@@ -45,5 +45,5 @@ jobs:
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
-  # Docs job returns in Stage 4: needs the Documenter deploy setup
-  # (gh-pages branch + token) and the full API doc pass.
+  # Docs are built locally with Documenter (`docs/make.jl`); a deploy job needs
+  # the gh-pages branch + token setup.

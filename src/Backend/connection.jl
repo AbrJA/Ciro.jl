@@ -29,38 +29,9 @@ end
     nothing
 end
 
-"""Get the operation type of a connection."""
-@inline function conn_op_type(conn::Connection)::EventType
-    t = ccall((:get_conn_op_type, _LIB), Cint, (Ptr{Cvoid},), conn.ptr)
-    return EventType(t)
-end
-
-"""Get the file descriptor associated with a connection."""
-@inline function conn_fd(conn::Connection)::Cint
-    ccall((:get_conn_fd, _LIB), Cint, (Ptr{Cvoid},), conn.ptr)
-end
-
 """Get pointer to the connection's internal buffer (`buffer_size()` bytes)."""
 @inline function conn_buffer(conn::Connection)::Ptr{UInt8}
     ccall((:get_conn_buffer, _LIB), Ptr{UInt8}, (Ptr{Cvoid},), conn.ptr)
-end
-
-"""Set the operation type on a connection."""
-@inline function set_conn_op!(conn::Connection, op::EventType)
-    ccall((:set_conn_op_type, _LIB), Cvoid, (Ptr{Cvoid}, Cint), conn.ptr, Cint(op))
-    nothing
-end
-
-"""Set the file descriptor on a connection."""
-@inline function set_conn_fd!(conn::Connection, fd::Integer)
-    ccall((:set_conn_fd, _LIB), Cvoid, (Ptr{Cvoid}, Cint), conn.ptr, Cint(fd))
-    nothing
-end
-
-"""Configure TCP_NODELAY on an accepted client socket."""
-@inline function configure_socket!(fd::Integer)
-    ccall((:configure_client_socket, _LIB), Cvoid, (Cint,), Cint(fd))
-    nothing
 end
 
 """Close a raw file descriptor."""

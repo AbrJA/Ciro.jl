@@ -67,26 +67,6 @@ function intercept end
 
 export AbstractCatcher, intercept
 
-# Backend Abstraction — enables alternative I/O backends
-
-"""
-    AbstractBackend
-
-Interface for I/O backends (io_uring, epoll, kqueue, etc.).
-
-Required:
-- `start_backend!(backend, handler_factory, port; kwargs...)` — start accepting connections
-- `stop_backend!(backend)` — stop and clean up
-
-The default implementation is `IOUringBackend` (Linux only, kernel ≥ 5.19).
-"""
-abstract type AbstractBackend end
-
-function start_backend! end
-function stop_backend! end
-
-export AbstractBackend, start_backend!, stop_backend!
-
 # Route Result — type-stable return from route()
 
 """
@@ -153,9 +133,9 @@ stop_executor!(::AbstractExecutor) = nothing
 export AbstractExecutor, SyncExecutor, execute!, isasync, start_executor!, stop_executor!
 
 """
-    stop!(component)
+    stop!(server)
 
-Request a graceful stop of a running component (a `Server` or an `Application`).
+Request a graceful stop of a running `Server`.
 """
 function stop! end
 
@@ -172,9 +152,8 @@ struct NullLogger <: AbstractLogger end
 
 Default error handler: logs the exception through `logger` at `Error` level (a
 no-op with the default `NullLogger`) and answers `500 Internal Server Error`
-without exposing internals. `Server(; logger=...)` and `Application(; logger=...)`
-wire that logger into the default catcher automatically; pass a custom catcher
-to change the behavior.
+without exposing internals. `Server(; logger=...)` wires that logger into the
+default catcher automatically; pass a custom catcher to change the behavior.
 """
 struct DefaultCatcher{L <: AbstractLogger} <: AbstractCatcher
     logger :: L
