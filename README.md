@@ -271,17 +271,19 @@ metrics = ServerMetrics()
 server = Server(; router, telemetry=metrics)
 metrics_snapshot(metrics)
 # (requests = 0, responses = 0, status_1xx = 0, status_2xx = 0, status_3xx = 0,
-#  status_4xx = 0, status_5xx = 0, exceptions = 0, bytes_in = 0, bytes_out = 0)
+#  status_4xx = 0, status_5xx = 0, exceptions = 0, bytes_in = 0, bytes_out = 0,
+#  active_connections = 0, pending = 0, shed = 0)
 
 Server(; router, telemetry=AccessLog())        # one line per response to stderr
 Server(; router, telemetry=AccessLog(devnull)) # or any IO
 # 2026-09-26T07:13:25.123 "GET /hello?x=1" 200 123 0.532ms
 ```
 
-`AccessLog` lines contain the request target, status, response bytes, and
-elapsed time (for streams, until the end of the body). Implement
+`AccessLog` lines contain the escaped request target, status, response bytes,
+and elapsed time (for streams, until the end of the body). Implement
 `AbstractTelemetry` (`telemetry_request!`, `telemetry_response!`,
-`telemetry_read!`, `telemetry_exception!`) to report to another system. The
+`telemetry_read!`, `telemetry_exception!`, `telemetry_connection!`,
+`telemetry_pending!`, `telemetry_shed!`) to report to another system. The
 default `NullTelemetry` compiles away.
 
 ### Middleware
@@ -344,8 +346,6 @@ both adapters run the same wire acceptance suite.
   `stop_executor!` drains queued jobs with `503` but does not wait for running
   handlers, and `stream_timeout_ms` only bounds streaming responses. Enforce
   timeouts inside handlers for external calls.
-- `Application`/`FakeTransport` is synchronous only (tests and embedded use);
-  use `Server` for `AsyncExecutor` and streaming.
 
 ## Documentation
 

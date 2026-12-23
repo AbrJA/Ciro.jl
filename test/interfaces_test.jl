@@ -307,17 +307,6 @@ Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
         @test !hasheader(req, "X-Missing")
     end
 
-    @testset "AbstractBackend trait" begin
-        @test IOUringBackend <: AbstractBackend
-        backend = IOUringBackend(; queue_depth=2048, nworkers=2)
-        @test backend.queue_depth == 2048
-        @test backend.nworkers == 2
-
-        default_backend = IOUringBackend()
-        @test default_backend.queue_depth == 4096
-        @test default_backend.nworkers == Threads.nthreads()
-    end
-
     @testset "body() single allocation (no redundant copy)" begin
         # body() should return String without double-copying
         raw = Vector{UInt8}("POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello")

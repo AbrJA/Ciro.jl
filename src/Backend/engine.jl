@@ -34,19 +34,9 @@ end
 # callers must treat -1 as a fatal connection error, never ignore it. Call
 # submit!() to flush unless the operation submits internally (accepts do).
 
-"""Queue a single-shot accept on the server socket."""
-@inline function queue_accept!(engine::Engine, conn::Connection)::Cint
-    ccall((:queue_accept, _LIB), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), engine.ptr, conn.ptr)
-end
-
 """Queue a multishot accept (kernel 5.19+). One SQE serves multiple accepts."""
 @inline function queue_multishot_accept!(engine::Engine, conn::Connection)::Cint
     ccall((:queue_multishot_accept, _LIB), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), engine.ptr, conn.ptr)
-end
-
-"""Queue a read into the connection's internal buffer."""
-@inline function queue_read!(engine::Engine, conn::Connection)::Cint
-    ccall((:queue_read, _LIB), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), engine.ptr, conn.ptr)
 end
 
 """
@@ -107,16 +97,6 @@ Combined: set fd on conn + queue read. One ccall instead of 3.
 @inline function accept_and_queue_read!(engine::Engine, conn::Connection, client_fd::Cint)::Cint
     ccall((:accept_and_queue_read, _LIB), Cint,
         (Ptr{Cvoid}, Ptr{Cvoid}, Cint), engine.ptr, conn.ptr, client_fd)
-end
-
-"""
-    queue_write_and_close!(engine, conn, data, len) -> Cint
-
-Combined: queue write + linked close. Kernel handles write→close atomically.
-"""
-@inline function queue_write_and_close!(engine::Engine, conn::Connection, data::Ptr{UInt8}, len::Integer)::Cint
-    ccall((:queue_write_and_close, _LIB), Cint,
-        (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{UInt8}, Cint), engine.ptr, conn.ptr, data, Cint(len))
 end
 
 """

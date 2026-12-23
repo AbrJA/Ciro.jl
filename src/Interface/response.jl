@@ -84,11 +84,11 @@ function _validate_headers(headers)
             throw(ArgumentError("invalid HTTP header name: $(repr(k))"))
         _valid_header_value(v) ||
             throw(ArgumentError("invalid HTTP header value for '$k': CR/LF/NUL are not allowed"))
-        if _hdr_key_eq(k, "Content-Length")
+        if hdr_key_eq_ci(k, "Content-Length")
             cl_seen && throw(ArgumentError("multiple Content-Length headers are not allowed"))
             _parse_content_length_value(v)
             cl_seen = true
-        elseif _hdr_key_eq(k, "Transfer-Encoding")
+        elseif hdr_key_eq_ci(k, "Transfer-Encoding")
             throw(ArgumentError("Transfer-Encoding is not allowed in a Response; use stream() for chunked bodies"))
         end
     end

@@ -1,6 +1,6 @@
 using Test
 using Ciro
-using Ciro.Runtime: Application, dispatch
+using Ciro.Runtime: dispatch
 
 @testset "Streaming" begin
 
@@ -39,8 +39,8 @@ using Ciro.Runtime: Application, dispatch
         get!(router, "/s", _ -> stream() do w
             write(w, "x")
         end)
-        app = Application(; router)
-        @test dispatch(app, Request("GET", "/s")).status == 500
+        resp = dispatch(router, SyncExecutor(), DefaultCatcher(), Request("GET", "/s"))
+        @test resp.status == 500
     end
 
     @testset "SSE framing" begin

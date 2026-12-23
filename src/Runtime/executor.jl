@@ -184,7 +184,7 @@ function _submit_async!(ex::AsyncExecutor, catcher, handler, ctx::RequestContext
     return true
 end
 
-# Application/FakeTransport drives executors synchronously; async needs the
-# adapter callback path (Server), so fail loudly instead of silently blocking.
+# Async execution needs the callback path (`dispatch_async` via `Server`), so
+# fail loudly instead of silently blocking a synchronous dispatch call.
 execute!(::AsyncExecutor, endpoint, ctx::RequestContext) =
-    error("AsyncExecutor requires the callback dispatch path; use Server (or SyncExecutor with Application)")
+    error("AsyncExecutor requires the callback dispatch path; use Server")
