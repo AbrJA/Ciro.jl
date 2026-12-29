@@ -90,37 +90,38 @@ function run_eventloop_threaded!(handler_factory::F, port::Integer;
                                 host::AbstractString="0.0.0.0",
                                 backlog::Int=8192,
                                 running::Threads.Atomic{Bool}=Threads.Atomic{Bool}(true)) where {F}
-    @assert nthreads > 0 "Need at least 1 thread"
+    nthreads > 0 || throw(ArgumentError("nthreads must be positive"))
+    nthreads <= Threads.nthreads() ||
+        throw(ArgumentError("nthreads=$nthreads exceeds Julia threads=$(Threads.nthreads())"))
 
-    tasks = Vector{Task}(undef, nthreads)
-    for tid in 1:nthreads
-        tasks[tid] = Threads.@spawn begin
+    errors = Vector{Any}(undef, nthreads)
+    fill!(errors, nothing)
+    errlock = ReentrantLock()
+
+    # `:static` keeps each engine task on its own Julia thread across the
+    # loop's `yield()` points (plain `@spawn` tasks may migrate). Each engine
+    # owns its ring, pools and connection tables, so thread-per-core is a real
+    # invariant here, not just a scheduling hope.
+    Threads.@threads :static for tid in 1:nthreads
+        engine = nothing
+        try
             engine = init_engine(port; host, backlog, queue_depth)
             engine === nothing && error("[Thread $tid] Failed to init io_uring engine")
-
-            try
-                handler, on_tick, drain = handler_factory(engine, tid)
-                run_eventloop!(handler, engine; running, on_tick, drain)
-            finally
-                close_engine!(engine)
+            handler, on_tick, drain = handler_factory(engine, tid)
+            run_eventloop!(handler, engine; running, on_tick, drain)
+        catch err
+            lock(errlock) do
+                errors[tid] === nothing && (errors[tid] = err)
             end
+            # Stop the sibling engines; they finish their drain and exit.
+            running[] = false
+        finally
+            engine === nothing || close_engine!(engine)
         end
     end
 
-    # If a worker fails, stop the others and let them drain before propagating.
-    try
-        for t in tasks
-            wait(t)
-        end
-    catch
-        running[] = false
-        for t in tasks
-            try
-                wait(t)
-            catch
-            end
-        end
-        rethrow()
+    for err in errors
+        err === nothing || throw(err)
     end
     nothing
 end

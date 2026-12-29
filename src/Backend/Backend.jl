@@ -20,18 +20,50 @@ const _LIB = normpath(joinpath(@__DIR__, "..", "..", "lib", "ciro.so"))
 """
     _LIB_AVAILABLE
 
-Whether the native io_uring library was found at load time. Never call a native
-symbol without checking this first: `using Ciro` and the transport-independent
-pipeline must work without the backend present.
+Whether the native io_uring library was found and passed the ABI check at load
+time. Never call a native symbol without checking this first: `using Ciro` and
+the transport-independent pipeline must work without the backend present.
 """
 const _LIB_AVAILABLE = Ref(false)
+const _EXPECTED_ABI_VERSION = 1
+const _NATIVE_ABI = Ref(0)
+const _NATIVE_ERROR = Ref("")
+
+"""Load and ABI-check the native library; on any failure leave `:auto` on the
+portable sockets backend with a clear message instead of calling mismatched
+symbols."""
+function _load_native!()
+    _LIB_AVAILABLE[] = false
+    _NATIVE_ABI[] = 0
+    _NATIVE_ERROR[] = ""
+    if !isfile(_LIB)
+        _NATIVE_ERROR[] = "Ciro: native library not found at $_LIB. " *
+                          "Compile with: cd lib && make"
+        return nothing
+    end
+    version = try
+        Int(ccall((:ciro_abi_version, _LIB), Cint, ()))
+    catch err
+        _NATIVE_ERROR[] = "Ciro: native library at $_LIB failed the ABI check " *
+                          "($(sprint(showerror, err))). Rebuild with: cd lib && make"
+        return nothing
+    end
+    if version != _EXPECTED_ABI_VERSION
+        _NATIVE_ERROR[] = "Ciro: native library ABI version $version at $_LIB does " *
+                          "not match expected $_EXPECTED_ABI_VERSION. " *
+                          "Rebuild with: cd lib && make"
+        return nothing
+    end
+    _NATIVE_ABI[] = version
+    _LIB_AVAILABLE[] = true
+    return nothing
+end
 
 function __init__()
-    _LIB_AVAILABLE[] = isfile(_LIB)
-    if !_LIB_AVAILABLE[] && Sys.islinux()
-        @warn """Ciro: native io_uring library not found at $_LIB
-        backend=:auto will use the portable :sockets backend.
-        To enable io_uring, compile the C library: cd lib && make"""
+    _load_native!()
+    if !_LIB_AVAILABLE[] && Sys.islinux() && !isempty(_NATIVE_ERROR[])
+        @warn _NATIVE_ERROR[] *
+              "\nbackend=:auto will use the portable :sockets backend."
     end
     return
 end
@@ -39,9 +71,13 @@ end
 """Whether the native io_uring backend can be used on this platform."""
 @inline io_uring_available()::Bool = Sys.islinux() && _LIB_AVAILABLE[]
 
+"""ABI version reported by the loaded native library (0 when unavailable)."""
+abi_version()::Int = _NATIVE_ABI[]
+
 """Human-readable reason why the native io_uring library is unavailable."""
 function native_library_error()::String
     _LIB_AVAILABLE[] && return ""
+    isempty(_NATIVE_ERROR[]) || return _NATIVE_ERROR[]
     return "Ciro: native library not found at $_LIB. Compile with: cd lib && make"
 end
 
@@ -70,8 +106,7 @@ IOUringBackend(; queue_depth::Int=4096, nworkers::Int=Threads.nthreads(),
 
 function start_backend!(backend::IOUringBackend, handler_factory::F, port::Integer;
                                    running::Threads.Atomic{Bool}=Threads.Atomic{Bool}(true)) where {F}
-    _LIB_AVAILABLE[] ||
-        error("Ciro: native library not found at $_LIB. Compile with: cd lib && make")
+    _LIB_AVAILABLE[] || error(native_library_error())
     run_eventloop_threaded!(handler_factory, port;
                             nthreads=backend.nworkers,
                             queue_depth=backend.queue_depth,
@@ -82,7 +117,7 @@ end
 
 
 # Public API
-export IOUringBackend, io_uring_available, start_backend!,
+export IOUringBackend, io_uring_available, abi_version, start_backend!,
        Engine, Connection, ConnectionPool, BufferPool,
        EventType, ACCEPT, READ, WRITE,
        CompletionEvent,

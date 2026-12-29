@@ -59,13 +59,25 @@ function ServerConfig(;
 end
 
 """Mutable per-process state: whether we are serving and how many connections
-are open. Shared by the workers through the `Server` object."""
+are open. Shared by the workers through the `Server` object.
+
+`running` is read on every response; `conn_count` is written only when a
+connection is accepted/released. Padding keeps them off the same cache line
+so accept churn does not invalidate the hot `running` reads. The global
+admission counter is intentional: `max_connections` is a server-wide exact
+cap, so it cannot be replaced by per-engine shards without changing that
+contract."""
 struct ServerRuntime
     running    :: Threads.Atomic{Bool}
+    _pad1      :: NTuple{7,UInt64}
     conn_count :: Threads.Atomic{Int}
+    _pad2      :: NTuple{7,UInt64}
 end
 
-ServerRuntime() = ServerRuntime(Threads.Atomic{Bool}(false), Threads.Atomic{Int}(0))
+ServerRuntime() = ServerRuntime(Threads.Atomic{Bool}(false),
+                                ntuple(_ -> UInt64(0), 7),
+                                Threads.Atomic{Int}(0),
+                                ntuple(_ -> UInt64(0), 7))
 
 struct Server{
     R <: AbstractRouter,

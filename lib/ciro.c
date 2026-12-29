@@ -11,6 +11,11 @@
 #include <signal.h>
 
 #define BUFFER_SIZE 65536
+#define CIRO_ABI_VERSION 1
+
+/* ABI handshake checked by Backend.__init__; bump when signatures/layout
+ * assumptions visible to Julia change. */
+int ciro_abi_version(void) { return CIRO_ABI_VERSION; }
 
 typedef enum { ACCEPT, READ, WRITE } op_type;
 

@@ -72,6 +72,18 @@ const LIB_AVAILABLE = isfile(Ciro.Backend._LIB)
         @test length(buf2) == 2048  # restored to capacity
     end
 
+    @testset "Native ABI handshake" begin
+        if LIB_AVAILABLE
+            @test Ciro.Backend.abi_version() == Ciro.Backend._EXPECTED_ABI_VERSION
+            @test Int(ccall((:ciro_abi_version, Ciro.Backend._LIB), Cint, ())) ==
+                  Ciro.Backend._EXPECTED_ABI_VERSION
+            @test isempty(Ciro.Backend.native_library_error())
+        else
+            @test Ciro.Backend.abi_version() == 0
+            @test !isempty(Ciro.Backend.native_library_error())
+        end
+    end
+
     if LIB_AVAILABLE
         @testset "Engine lifecycle" begin
             @test buffer_size() > 0
@@ -129,6 +141,27 @@ const LIB_AVAILABLE = isfile(Ciro.Backend._LIB)
             c3 = acquire!(pool)
             @test c3.ptr == c1.ptr
             free_connection!(c3)
+        end
+
+        @testset "Engine loops stay pinned to one thread" begin
+            if Threads.nthreads() < 2
+                @test_skip true
+            else
+                running = Threads.Atomic{Bool}(true)
+                seen = [Int[] for _ in 1:2]
+                factory = function (engine, tid)
+                    handler = _ -> nothing
+                    on_tick = () -> begin
+                        push!(seen[tid], Threads.threadid())
+                        length(seen[tid]) >= 20 && (running[] = false)
+                    end
+                    drain = () -> true
+                    return handler, on_tick, drain
+                end
+                run_eventloop_threaded!(factory, 0; nthreads=2, running)
+                @test all(t -> !isempty(t) && length(unique(t)) == 1, seen)
+                @test seen[1][1] != seen[2][1]
+            end
         end
     else
         @info "Skipping ccall-based Backend tests (lib/ciro.so not found)"
