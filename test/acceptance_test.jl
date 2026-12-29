@@ -76,6 +76,23 @@ function _close(c::TestClient)
     return nothing
 end
 
+struct _Linger
+    onoff::Cint
+    linger::Cint
+end
+
+"""Close with SO_LINGER=0 so the peer sees an RST instead of an orderly FIN."""
+function _close_rst(c::TestClient)
+    if c.fd >= 0
+        opt = Ref(_Linger(Cint(1), Cint(0)))
+        ccall(:setsockopt, Cint, (Cint, Cint, Cint, Ref{_Linger}, UInt32),
+              c.fd, _SOL_SOCKET, Cint(13), opt, UInt32(sizeof(_Linger)))
+        ccall(:close, Cint, (Cint,), c.fd)
+    end
+    c.fd = -1
+    return nothing
+end
+
 function _send(c::TestClient, data::AbstractString)
     bytes = Vector{UInt8}(codeunits(data))
     off = 0
@@ -726,6 +743,27 @@ end
                         _close(c)
                     end
                 end
+                sleep(0.2)
+                GC.gc()
+                @test _fd_count() - before <= 5
+            end
+
+            @testset "abrupt partial clients do not leak state" begin
+                GC.gc()
+                before = _fd_count()
+                for _ in 1:25
+                    # Full request answered while the peer resets without reading.
+                    c = TestClient(port)
+                    _send(c, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+                    _close_rst(c)
+                    # Partial body still pending when the peer resets.
+                    c2 = TestClient(port)
+                    _send(c2, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc")
+                    _close_rst(c2)
+                end
+                sleep(0.3)   # let reset completions drain
+                @test startswith(roundtrip(port, "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 200")
                 sleep(0.2)
                 GC.gc()
                 @test _fd_count() - before <= 5

@@ -3,6 +3,7 @@
 # Dicts without locks.
 
 const _SocketsConn = HTTPConn{Sockets.TCPSocket}
+const _SOCKETS_READ_CHUNK = 8192
 
 mutable struct SocketsEntry
     sock     :: Sockets.TCPSocket
@@ -10,6 +11,7 @@ mutable struct SocketsEntry
     released :: Bool
     reply    :: Channel{_OutboundMsg{_SocketsConn}}  # async replies/chunks; closed to wake the task
     wbuf     :: Vector{UInt8}       # per-connection response scratch
+    rbuf     :: Vector{UInt8}       # per-connection read scratch (reused)
 end
 
 mutable struct SocketsIO{S <: Server} <: AbstractIO
@@ -19,6 +21,7 @@ mutable struct SocketsIO{S <: Server} <: AbstractIO
     states   :: Dict{UInt64, HTTPConn{Sockets.TCPSocket}}
     entries  :: Dict{UInt64, SocketsEntry}
     free     :: Vector{HTTPConn{Sockets.TCPSocket}}
+    scratch  :: Vector{HTTPConn{Sockets.TCPSocket}}  # sweep snapshot scratch
     stop_time:: Float64
 end
 
@@ -30,7 +33,18 @@ function SocketsIO(server::S, listener::Sockets.TCPServer) where {S <: Server}
     return SocketsIO{S}(server, listener, cfg,
                         Dict{UInt64, HTTPConn{Sockets.TCPSocket}}(),
                         Dict{UInt64, SocketsEntry}(),
+                        HTTPConn{Sockets.TCPSocket}[],
                         HTTPConn{Sockets.TCPSocket}[], 0.0)
+end
+
+"""Copy live connection states into the reusable sweep scratch; retiring a
+connection mutates `io.states`, so sweeps cannot iterate it directly."""
+function _sockets_snapshot!(io::SocketsIO)
+    empty!(io.scratch)
+    for (_, st) in io.states
+        push!(io.scratch, st)
+    end
+    return io.scratch
 end
 
 # AbstractIO implementation
@@ -169,15 +183,19 @@ function _sockets_connection(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket},
                 # completes it and acks the worker.
                 _sockets_deliver(io, st, take!(entry.reply))
             elseif st.phase != :awaiting
-                data = try
-                    readavailable(entry.sock)
+                buf = entry.rbuf
+                nread = try
+                    Base.wait_readnb(entry.sock, 1)
+                    avail = bytesavailable(entry.sock)
+                    avail <= 0 ? 0 :
+                        readbytes!(entry.sock, buf, min(avail, length(buf)))
                 catch
                     break
                 end
-                isempty(data) && break
+                nread == 0 && break
 
                 st.inflight = :none
-                http_on_read(io, st, pointer(data), length(data))
+                GC.@preserve buf http_on_read(io, st, pointer(buf), nread)
             end
 
             # A handler may run on a worker thread; wait for its reply before
@@ -242,7 +260,8 @@ function _sockets_accept_loop(io::SocketsIO)
 
         id = objectid(sock)
         entry = SocketsEntry(sock, 0, false,
-                             Channel{_OutboundMsg{_SocketsConn}}(1), UInt8[])
+                             Channel{_OutboundMsg{_SocketsConn}}(1), UInt8[],
+                             Vector{UInt8}(undef, _SOCKETS_READ_CHUNK))
         io.states[id] = st
         io.entries[id] = entry
         @async _sockets_connection(io, st, entry)
@@ -255,7 +274,7 @@ connection, and waits for release (forced after `shutdown_timeout`)."""
 function _sockets_drain_loop(io::SocketsIO)
     while io.server.runtime.running[]
         now = time()
-        for (_, st) in collect(io.states)
+        for st in _sockets_snapshot!(io)
             (st.retired || !http_expired(st, now)) || http_retire(io, st)
         end
         sleep(0.1)
@@ -268,13 +287,13 @@ function _sockets_drain_loop(io::SocketsIO)
     # Retire everything except handlers/streams still running on an async
     # executor; those get until the deadline to report back.
     while !isempty(io.states) && time() < deadline
-        for (_, st) in collect(io.states)
+        for st in _sockets_snapshot!(io)
             (st.retired || st.phase == :awaiting || st.phase == :streaming) && continue
             http_retire(io, st)
         end
         sleep(0.05)
     end
-    for (_, st) in collect(io.states)
+    for st in _sockets_snapshot!(io)
         st.retired || http_finalize(io, st)
     end
     return

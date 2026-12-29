@@ -650,4 +650,31 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         @test header(req, "Host") == "x"
         @test isempty(body(req))
     end
+
+    @testset "HTTP date cache publication" begin
+        date_re = r"^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$"
+        @test occursin(date_re, Ciro.HTTP._http_date())
+        tasks = [Threads.@spawn begin
+                     ok = true
+                     for _ in 1:200
+                         s = Ciro.HTTP._http_date()
+                         ok &= occursin(date_re, s)
+                     end
+                     ok
+                 end for _ in 1:4]
+        @test all(fetch, tasks)
+    end
+
+    @testset "uring reply queue is bounded and closes on drain" begin
+        router = Trie()
+        sync_server = Server(; router)
+        @test Ciro.Core._reply_channel_capacity(sync_server, 2) == 64
+        async_server = Server(; router, executor=AsyncExecutor(; max_pending=10))
+        @test Ciro.Core._reply_channel_capacity(async_server, 4) == 10 + 4 + 64
+
+        fake_engine = Ciro.Backend.Engine(Ptr{Cvoid}(0), 0)
+        io = Ciro.Core.UringIO(async_server, fake_engine; reply_capacity=2)
+        @test Ciro.Core._drain_done(io) == true
+        @test !isopen(io.replies)
+    end
 end

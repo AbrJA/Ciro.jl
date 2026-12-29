@@ -43,7 +43,11 @@ end
     queue_write!(engine, conn, data::Ptr{UInt8}, len) -> Cint
 
 Queue a write from `data` (len bytes). The caller MUST keep the data alive
-(via GC.@preserve or pool ownership) until write completion.
+until the write completion (CQE): wrap the call in `GC.@preserve buf` and keep
+the buffer referenced from the connection's pending write (so it cannot be
+released back to the buffer pool while a queued/partial write still points at
+it). Short writes re-queue with the same buffer; never release it before the
+final CQE.
 """
 @inline function queue_write!(engine::Engine, conn::Connection, data::Ptr{UInt8}, len::Integer)::Cint
     ccall((:queue_write, _LIB), Cint,

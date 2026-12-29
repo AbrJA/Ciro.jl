@@ -13,7 +13,7 @@ using ..Interface
 using ..Interface: Request, RequestContext, Response, RouteResult, matched, not_found, method_not_allowed, log!, execute!, freeze!, _escape_log_field
 import ..Interface: stop!, _TelemetryCatcher
 using ..Backend
-using ..Runtime: dispatch, dispatch_async, pending_count, shed_count
+using ..Runtime: dispatch, dispatch_async, pending_count, shed_count, AsyncExecutor
 using ..HTTP
 import ..HTTP: io_config, io_running, io_read, io_acquire_buffer, io_write,
                io_on_write, io_shutdown, io_close, io_release, io_dispatch,
