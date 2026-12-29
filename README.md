@@ -77,13 +77,21 @@ start!(server)
 ## Status and Limitations
 
 - io_uring is Linux-only and needs the native library; `backend=:auto` falls
-  back to Sockets elsewhere. The Sockets backend uses one accept loop (ignores
-  `nworkers`) and blocking writes without a send timeout.
+  back to Sockets elsewhere. The Sockets backend uses one `@async` accept loop
+  (ignores `nworkers`) and blocking writes without a send timeout.
+- The native library is ABI-checked at load time (`ciro_abi_version`); a JLL
+  binary distribution is still pending (build with `make -C lib`).
+- io_uring engines are pinned one per Julia thread, so `nworkers` must not
+  exceed `Threads.nthreads()`; leave a thread free when using `AsyncExecutor`.
+- AOT/`--trim` is not supported or tested in 0.1.0.
 - SIGTERM cannot be intercepted by Julia code; stop with `stop!` or SIGINT.
 - HTTP/1.1 only; no TLS or HTTP/2 (terminate TLS at a reverse proxy).
 - Streaming and SSE require `AsyncExecutor` and hold one worker per open
   stream; async handlers have no cancellation or per-handler timeout in 0.1.0
   (see [Architecture](docs/src/architecture.md#status-and-limitations)).
+- Performance: `benchmarks/alloc_bench.jl` is a strict CI allocation gate;
+  latency/throughput baselines and methodology are in
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## License
 

@@ -174,7 +174,10 @@ start!(server; nworkers=2)
 
 Run Julia with more threads than event-loop workers (for example
 `julia --threads=6` for `nworkers=2` and `worker_threads=4`) so handlers can
-run in parallel.
+run in parallel. io_uring engine workers are pinned one per Julia thread, so
+`nworkers` must not exceed `Threads.nthreads()`; the default (`nworkers=0`)
+uses one engine per thread and reduces it automatically when `AsyncExecutor`
+is active.
 
 Handlers run to completion: there is no handler cancellation or per-handler
 timeout in 0.1.0. `stop_executor!` drains queued jobs with `503` but does not

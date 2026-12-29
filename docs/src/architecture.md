@@ -3,49 +3,89 @@
 ```text
 Interface   contracts and value types (Request, Response, RequestContext, traits)
     ↑
+Backend     io_uring native FFI (Engine, Connection, pools), ABI-checked, lazy
+    ↑
 Router      trie matching, params, groups, HEAD/405
     ↑
 Runtime     the one pipeline: dispatch → executor → catcher
     ↑
 HTTP        transport-agnostic state machine: incremental parse, framing,
-            limits, timeouts, pipelining, response queueing
+            limits, timeouts, pipelining, response queueing/streaming
     ↑
-Backend     AbstractIO adapters: UringIO (io_uring) and SocketsIO
-    ↑
-Core        Server: config + runtime state, workers, accept, drain
+Core        Server: config + runtime state, UringIO/SocketsIO adapters,
+            event loops, accept, drain
 ```
 
-The HTTP layer talks to a backend only through the `AbstractIO` interface, and
-both adapters run the same wire acceptance suite.
+The strict include order is documented in `src/Ciro.jl`
+(`Interface → Backend → Router → Runtime → HTTP → Core`). The HTTP layer talks
+to an adapter only through the `AbstractIO` interface, and both `UringIO` and
+`SocketsIO` run the same wire acceptance suite. `Backend` loads even when
+`lib/ciro.so` is absent; `:auto` then falls back to `:sockets`.
 
 ## Module Structure
 
 ```
 Ciro.jl
 ├── Interface   → Request/Response, RequestContext, Stream, telemetry, abstract traits
+├── Backend     → io_uring engine/connection primitives, buffer/connection pools
 ├── Router      → trie routing with typed parameters
 ├── Runtime     → single dispatch pipeline + AsyncExecutor
 ├── HTTP        → connection state machine, serialization, AbstractIO seam
-├── Backend     → io_uring primitives (UringIO) + SocketsIO adapter
-└── Core        → Server, worker/event loop, connection handling
+├── Core        → Server, UringIO/SocketsIO adapters, event loop, drain
 ```
 
-## Testing
+## Concurrency model
+
+- One `UringIO` per event-loop worker. Its ring, pools, connection tables and
+  reply queue are owned by that worker; engine tasks are pinned to a Julia
+  thread with `Threads.@threads :static` (`nworkers <= Threads.nthreads()`),
+  so state is never shared across threads except the explicit channels.
+- `AsyncExecutor` runs handlers on a bounded set of worker tasks. Requests are
+  copied before crossing the boundary; replies/stream chunks come back through
+  a bounded per-engine queue (capacity `max_pending + workers + margin`) and
+  are delivered on the event-loop thread with a connection generation check.
+  Synchronous replies (early 404/405/501 and shed responses) are delivered
+  inline on the loop thread instead of entering the queue.
+- Streaming is backpressured per chunk: the worker blocks on an `ack` channel
+  until the event loop flushes (or fails) the chunk.
+- Shutdown drains in-flight writes/streams until `shutdown_timeout`, then
+  retires remaining connections and closes the reply queue to unblock workers.
+
+## Native ABI
+
+`Backend.__init__` loads `lib/ciro.so` only if `ciro_abi_version()` matches the
+Julia-side `_EXPECTED_ABI_VERSION`; otherwise `using Ciro` warns and `:auto`
+uses the portable sockets backend. Changing C signatures or layout assumptions
+requires bumping the version in `lib/ciro.c` and `src/Backend/Backend.jl`.
+Buffers passed to `queue_write!` must stay alive until their write CQE
+(`GC.@preserve` plus pending-write ownership); never release a pooled buffer
+before the final completion.
+
+## Testing and measurement
 
 ```bash
 (cd lib && make)   # required for the io_uring backend
-julia --project=. -e 'using Pkg; Pkg.test()'
+JULIA_NUM_THREADS=4 julia --project=. -e 'using Pkg; Pkg.test()'
+julia --project=. benchmarks/alloc_bench.jl   # strict allocation budgets
+julia --project=. benchmarks/e2e_bench.jl     # informational latency/throughput
 ```
 
 The test suite includes Aqua, JET, and wire-level acceptance tests that start
 real servers for both backends. The `julia` blocks in the README (except the
-installation and server-start examples) are also executed by the tests.
+installation and server-start examples) are also executed by the tests. Local
+baselines and methodology live in `docs/BENCHMARKS.md`.
 
 ## Status and Limitations
 
 - io_uring is Linux-only and needs the native library; `backend=:auto` falls
-  back to Sockets elsewhere. The Sockets backend uses one accept loop (ignores
-  `nworkers`) and blocking writes without a send timeout.
+  back to Sockets elsewhere. The Sockets backend uses one `@async` accept loop
+  (ignores `nworkers`) and blocking writes without a send timeout.
+- JLL binary distribution is not wired yet (pending the Yggdrasil recipe);
+  builds use `lib/ciro.so` from the checkout.
+- AOT/`--trim` is not supported or tested in 0.1.0; the package relies on
+  normal Julia compilation/precompilation. Some dynamic dispatch
+  (`Base.invokelatest`, `Any` handler/params fields) is intentionally kept for
+  world-age correctness and router generality.
 - SIGTERM cannot be intercepted by Julia code; stop with `stop!` or SIGINT.
 - HTTP/1.1 only; no TLS or HTTP/2 (terminate TLS at a reverse proxy).
 - Streaming and SSE require `AsyncExecutor` and hold one worker per open

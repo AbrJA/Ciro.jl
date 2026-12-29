@@ -1,0 +1,88 @@
+# Benchmarks y línea base
+
+> Línea base local (2026-12-29). Los números **no son comparables entre
+> máquinas**; usar la misma máquina, versión de Julia y flags para comparar
+> commits. La latencia/throughput son informativos: los runners compartidos de
+> CI son demasiado ruidosos para techos duros. Las **allocations** sí son un
+> gate estricto (`benchmarks/alloc_bench.jl`, CI Linux).
+
+## Entorno de la línea base
+
+- CPU: Intel Core i7-9800X @ 3.80 GHz, 8 cores / 16 threads (`nproc=16`).
+- OS: Linux 6.18.68 (Manjaro), x86_64.
+- Julia: 1.13.5 (LTS 1.10 validado por CI; el margen de budgets cubre ambas).
+- Commit base: `ca40021` + cambios de la Fase 0/1 (sin commitear al medir).
+- `lib/uring`: `make -C lib` con `CFLAGS_RELEASE=-O3` y flags genéricos
+  (`ARCH_FLAGS` vacío; no `-march=native`).
+- No se fijó frecuencia ni pinneo de CPU (mediciones orientativas, máquina de
+  desarrollo); el cliente de `e2e_bench.jl` corre en un solo hilo libuv y
+  satura alrededor de ~45–50k req/s, así que las cifras a 64 conexiones miden
+  sobre todo al cliente. Para comparar servidores usar `benchmarks/run_bench.sh`
+  con `oha`.
+
+## 1. Allocation budgets (gate estricto)
+
+Comando: `julia --project=. benchmarks/alloc_bench.jl`
+
+| Scenario | Medido | Budget |
+|---|---:|---:|
+| route static | 32 B | 64 B |
+| route param | 144 B | 256 B |
+| route! static (scratch) | 0 B | 16 B |
+| route! param (scratch) | 0 B | 16 B |
+| request build (views) | 272 B | 800 B |
+| text response | 0 B | 512 B |
+| fail response | 0 B | 512 B |
+| **pipeline static** (parse+build+dispatch+serialize) | **320 B** | 512 B |
+| **pipeline param** (idem `/users/42`) | **336 B** | 512 B |
+
+`pipeline` usa `HTTPConn` con buffers reutilizados, `SyncExecutor`,
+`NullLogger`/`DefaultCatcher` y `NullTelemetry`; mide la ruta síncrona completa
+por request sin I/O.
+
+## 2. End-to-end informativo
+
+Comando:
+`julia --project=. benchmarks/e2e_bench.jl --backend=<uring|sockets> --threads=N --connections=M --path=/users/42 --duration=2 --warmup=0.5`
+
+Servidor en subproceso (`Server(; backend)` sync executor, ruta `text("User: id")`),
+cliente keep-alive Julia/libuv en el proceso del bench. `warmup` se paga antes
+de medir y `wait_ready` hace un request real para compilar la ruta.
+
+| Backend | Threads | Conns | Path | req/s | p50 ms | p95 ms | p99 ms | errores |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| uring | 4 | 64 | /users/42 | 47 462 | 1.166 | 1.752 | 2.004 | 0 |
+| uring | 4 | 64 | / | 50 989 | 1.132 | 1.732 | 1.955 | 0 |
+| uring | 1 | 1 | /users/42 | 38 036 | 0.023 | 0.038 | 0.043 | 0 |
+| sockets | 4 | 64 | /users/42 | 46 688 | 1.356 | 1.771 | 2.072 | 0 |
+| sockets | 1 | 1 | /users/42 | 33 421 | 0.026 | 0.040 | 0.058 | 0 |
+
+Lectura: a 64 conexiones el cliente libuv es el cuello (~47–51k req/s en ambos
+backends); a 1 conexión se ve el costo por request (uring ~38k, sockets ~33k,
+p50 ~23–26 µs). El benchmark sirve para comparar commits en la misma máquina y
+para detectar colapsos/errores; no para afirmar throughput máximo del servidor.
+
+## 3. Comparación contra otros servidores (manual)
+
+`benchmarks/run_bench.sh` sigue siendo el harness comparativo (khttp Rust vía
+`oha`, keep-alive vs `Connection: close`). Requiere `oha` y los servidores
+levantados a mano; no es gate de CI.
+
+## 4. Resultados post-cambios (Fases 1–3)
+
+- `alloc_bench.jl`: sin cambios en los budgets de pipeline (320 B static /
+  336 B param); `route static` 32 B y `route param` 144 B en 1.13, 64 B/232 B
+  en 1.10 (dentro de budget).
+- `e2e_bench.jl` (8 conexiones, 1 s, `/users/42`): sockets ~52 080 req/s y
+  uring ~47 820 req/s; variación esperable por ruido del cliente libuv.
+- Suite completa: 1357/1357 en Julia 1.13.5 y 1.10.14 (incluye el soak corto
+  de RST/body parcial y los tests de pinneo/ABI/shards).
+
+## 5. Cómo registrar cambios
+
+Toda optimización o cambio de hot path debe acompañarse de:
+
+1. salida antes/después de `alloc_bench.jl` (mismo commit base, misma máquina),
+2. corrida de `e2e_bench.jl` con los mismos flags (guardar al menos una fila),
+3. nota breve en `docs/BENCHMARKS.md` o en el mensaje de commit, incluyendo
+   optimizaciones descartadas y por qué.

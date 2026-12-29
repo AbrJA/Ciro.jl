@@ -17,9 +17,14 @@ lib/*.dll
 /WORKLOG.md
 /ARCHITECTURE.md
 /docs/*.md
+!/docs/DESIGN_LESSONS.md
+!/docs/INFORME_GAPS.md
+!/docs/PLAN_GAPS.md
+!/docs/BENCHMARKS.md
 
-# Benchmarks (dev-only harness, kept locally)
-/benchmarks/
+# Benchmarks: harness and comparison server source are versioned;
+# build artifacts and local scratch stay out.
+/benchmarks/khttp/target/
 target/
 bench/
 

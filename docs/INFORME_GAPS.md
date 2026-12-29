@@ -1,0 +1,156 @@
+# Informe de brechas — Lecciones de performance y completitud
+
+> Revisión estática sobre el commit `ca40021` (árbol limpio, 2026-12-29).
+> No se corrieron benchmarks nuevos todavía: esa es la brecha M1.
+> Decisiones aprobadas al cierre del informe: ver sección «Decisiones».
+
+## Veredicto
+
+Las lecciones aplican casi por completo. Ciro ya adoptó un estándar equivalente
+(`docs/DESIGN_LESSONS.md`, origen Mongoose) y buena parte del código lo cumple.
+Las brechas restantes son de **medición/gates**, **colas y contadores
+compartidos**, **ABI/JLL** y **documentación desalineada**; no hay un defecto
+estructural en el modelo single-writer de los event loops.
+
+### Aplicabilidad por bloque
+
+| Bloque de lecciones | Aplicabilidad | Estado |
+|---|---|---|
+| 1. Medición antes que intuición | Total | Parcial: hay microbench con budgets; falta end-to-end y techos en CI |
+| 2. Arquitectura de concurrencia | Total, con traducción | Base single-writer sólida; gaps en colas, atomics globales, dispatch dinámico |
+| 3. Memoria y zero-copy | Total | Muy avanzada; quedan allocations en sockets/log y verificación de pools |
+| 4. Interoperabilidad y FFI | Parcial | Offsets/structs N/A (API C por accesores); faltan JLL + check de ABI |
+| 5. Correctitud y completitud | Total | Suite fuerte; docs internos desalineados y CI sin docs/bench/soak |
+| 6. Proceso | Total, con tensión | WORKLOG/commits atómicos OK; benchmarks y docs internos estaban ignorados |
+
+**No aplica tal cual**
+
+- `Condition`/wakes: Ciro usa `Channel`; la lección equivalente (protocolo de
+  cierre y `ack` encapsulado en `_run_stream`/`_sockets_close`) ya existe.
+- Colas lock-free/spin propias: `Channel` + contador con shed explícito es el
+  mecanismo correcto para el modelo; no agregar estructuras sin medir contención.
+- `fieldoffset`/structs espejo: la API C es por accesores, no se copian structs
+  grandes; sólo aplican ABI/versión y ownership de buffers.
+- Static files/TLS/HTTP2/WS: fuera de alcance actual.
+
+## Lo que ya cumple (no rehacer)
+
+- Estado mutable con dueño único por engine (`src/Core/worker.jl:166`), sin locks
+  en el loop uring; tablas por adaptador (`SocketsIO` en un solo task `@async`).
+- Backpressure de streaming con `ack::Channel{Bool}(1)`
+  (`src/Core/worker.jl:101-135`) y reply por conexión `Channel(1)` en sockets
+  (`src/Core/sockets.jl:245`).
+- Límites explícitos validados en construcción (`src/Core/server.jl:32-58`) y
+  shed `503` + `Retry-After` por conexiones y por executor
+  (`src/Runtime/executor.jl:150-180`).
+- Zero-copy real: request views, `route!` con scratch, params como rangos,
+  pools de buffers/conexiones; `GC.@preserve` en serialize/state.
+- Gates: suite 1300+, acceptance wire en ambos backends, Aqua+JET dentro de
+  `runtests`, CI LTS+latest en Linux/Windows/macOS.
+
+## Hallazgos
+
+Prioridad: **P0** correctitud/riesgo inmediato, **P1** viola una lección directa,
+**P2** mejora medible, **P3** higiene/doc.
+Esfuerzo: **S** <0.5d, **M** 0.5–2d, **L** >2d.
+
+### 1. Medición
+
+| ID | Hallazgo | Evidencia | Prio | Esf |
+|---|---|---|---|---|
+| M1 | Sin benchmark end-to-end en CI (throughput, p50/p99, errores, alloc/request). `run_bench.sh` es manual, sólo req/s, sin warmup ni pinneo; `alloc_bench.jl` es microbench | `.github/workflows/CI.yml`, `benchmarks/run_bench.sh`, `benchmarks/alloc_bench.jl` | P1 | M |
+| M2 | Sin techo automático de alloc/latencia del pipeline completo (sólo microbench por pieza) | `benchmarks/alloc_bench.jl:27-48` | P1 | S |
+| M3 | Línea base dispersa en docs internos ignorados; harness no versionado | `docs/BACKLOG.md:296-301`, `.gitignore` | P1 | S |
+| M4 | `run_bench.sh` no controla entorno: 10s fijos, 256 conexiones, sin pinneo, sin matriz de threads ni backend `:sockets` | `benchmarks/run_bench.sh:13-16` | P2 | M |
+
+### 2. Concurrencia
+
+| ID | Hallazgo | Evidencia | Prio | Esf |
+|---|---|---|---|---|
+| C1 | Cola de replies worker→loop de uring sin cota (`Channel(Inf)`). En la práctica acotada por `max_pending=256` + acks de stream, pero el contrato no es explícito | `src/Core/worker.jl:189`, `:308` | P2 | S |
+| C2 | `conn_count` es un `Atomic` global compartido por todos los engines (accept/release) | `src/Core/server.jl:65`, `src/Core/worker.jl:443,261` | P2 | S/M |
+| C3 | `ServerMetrics` hace 3–5 `atomic_add!` globales por request; con telemetría activa hay contención/false sharing entre engines (`NullTelemetry` no paga) | `src/Interface/telemetry.jl:74-95` | P2 | M |
+| C4 | `AsyncJob` con campos `Any` (`handler`, `catcher`, `reply`) y 5 usos de `Base.invokelatest` en el worker | `src/Runtime/executor.jl:24-28,114,136,140,147` | P2 | L |
+| C5 | Afinidad task↔thread de `Threads.@spawn` por engine no garantizada ni testeada; hoy se sostiene por el `ccall` bloqueante | `src/Backend/eventloop.jl:97` | P2 | M |
+| C6 | `SocketsIO` es un único loop `@async`; `collect(io.states)` en cada sweep (100 ms) asigna. Es límite de portabilidad a documentar | `src/Core/sockets.jl:258,271,277` | P2 | S/M |
+| C7 | Caché de Date: `Ref{String}` global leído sin lock mientras otro thread lo escribe; la publicación se apoya en `_DATE_SEC` atómico, pero el `Ref` no tiene sincronización en el modelo de memoria | `src/HTTP/serialize.jl:10-28` | **P1** | S |
+
+### 3. Memoria y zero-copy
+
+| ID | Hallazgo | Evidencia | Prio | Esf |
+|---|---|---|---|---|
+| Z1 | `readavailable` asigna un buffer por lectura en el backend sockets | `src/Core/sockets.jl:173` | P2 | M |
+| Z2 | `_escape_log_field` crea `IOBuffer` + `String` por línea de access log | `src/Interface/telemetry.jl:159-175,199-206` | P2 | S |
+| Z3 | `RequestContext.params`/`RouteResult.params` tipados `Any` (boxing 320 B medido; diferido a pasada trim) | `src/Interface/types.jl:92`, `docs/BACKLOG.md:294-301` | P2 | L |
+| Z4 | Buffers pasados a C vía `queue_write!` (`pointer(buf)`) se sostienen por rooting en `entry.pending`; falta `GC.@preserve` explícito y test de estrés de pools bajo RST/timeout | `src/Core/worker.jl:246-259`, `src/Backend/engine.jl:43-55` | P1 | M |
+
+### 4. FFI
+
+| ID | Hallazgo | Evidencia | Prio | Esf |
+|---|---|---|---|---|
+| F1 | Ruta nativa fija `lib/ciro.so` + `isfile`; sin JLL (bloqueado por PR Yggdrasil 16239) | `src/Backend/Backend.jl:18-30`, `lib/build_tarballs.jl` | P1 | M/L |
+| F2 | Sin verificación de ABI/versión al iniciar; `lib/ciro.c` no expone símbolo de versión | `src/Backend/engine.jl:14`, `lib/ciro.c` | P1 | S/M |
+| F3 | Sin smoke test de carga/ABI con mensaje claro ante librería incompatible | `test/backend_test.jl:7` | P1 | S |
+
+### 5. Correctitud y completitud
+
+| ID | Hallazgo | Evidencia | Prio | Esf |
+|---|---|---|---|---|
+| K1 | Docs desalineados: `PROBLEMAS_PENDIENTES.md` lista problemas ya resueltos; `INFRA_BLOCKED_FEATURES.md` describe chunked/timeouts/SSE bloqueados; `DESIGN_LESSONS.md` cita `test/runtests_stream.jl`, `bench/`, `CHANGELOG.md`, `FakeTransport`, `Application`, `TransportToken` | `docs/PROBLEMAS_PENDIENTES.md`, `docs/INFRA_BLOCKED_FEATURES.md`, `docs/DESIGN_LESSONS.md:43,204,357,543` | P2 | S |
+| K2 | CI no corre build de docs, ni `alloc_bench.jl`, ni matriz de threads, ni soak/leak | `.github/workflows/CI.yml` | P1 | M |
+| K3 | Tests nativos se omiten si falta `ciro.so`; CI debe garantizar que el job Linux no los omita | `test/backend_test.jl:5-7,134` | P2 | S |
+| K4 | Estado AOT/`--trim` no documentado en README/architecture | `README.md`, `docs/src/architecture.md` | P2 | S (doc) / L (impl) |
+
+### 6. Proceso
+
+| ID | Hallazgo | Evidencia | Prio | Esf |
+|---|---|---|---|---|
+| P1 | `.gitignore` excluye `/benchmarks/`, `/WORKLOG.md`, `/ARCHITECTURE.md`, `/docs/*.md`: benchmarks y estándar no son parte versionada del proyecto | `.gitignore:15-24` | P1 | S/M |
+| P2 | `CHANGELOG.md` ausente aunque el estándar lo exige | raíz del repo | P3 | S |
+| P3 | Decisiones descartadas registradas sólo parcialmente (mayoría en WORKLOG ignorado) | `docs/BACKLOG.md:224-240` | P3 | S |
+
+## Decisiones (2026-12-29)
+
+1. **Artefactos**: versionar `docs/INFORME_GAPS.md`, `docs/PLAN_GAPS.md`,
+   `docs/DESIGN_LESSONS.md`, `docs/BENCHMARKS.md` y `benchmarks/` (sin
+   `benchmarks/khttp/target/` ni `bench/`). No publicarlos en `docs/src/`.
+2. **CI**: allocations con gate estricto (deterministas); latencia/throughput en
+   job informativo no bloqueante (`continue-on-error: true`) o manual, por ruido
+   de runners compartidos.
+3. **FFI**: check de ABI local ahora (`ciro_abi_version()` + smoke test); JLL
+   queda documentado como bloqueado por Yggdrasil 16239, fuera del camino crítico.
+4. **`invokelatest`**: al final de Fase 2 / Fase 3, con benchmark end-to-end ya
+   funcionando y tests de ciclos `start!`/`stop!`. Tipar `AsyncJob` se evalúa
+   antes, sin eliminar `invokelatest` a ciegas.
+5. **C7** (carrera del caché de Date) sube a prioridad alta y entra en Fase 2.
+6. **Z4**: en Fase 1 sólo el contrato (`GC.@preserve` + documentación); el test
+   de estrés de pools bajo RST/timeout va junto al soak de cierre (Fase 4).
+
+## Estado de cierre (2026-12-29)
+
+Verificado con `JULIA_NUM_THREADS=4 Pkg.test()` → **1357/1357** en Julia
+1.13.5 y 1.10.14; `alloc_bench.jl` sin regresiones; docs build OK; e2e
+informativo en `docs/BENCHMARKS.md`.
+
+| Área | Estado |
+|---|---|
+| M1–M4 | **Cerrado**: `benchmarks/e2e_bench.jl`, `docs/BENCHMARKS.md`, CI alloc/docs/bench y línea base versionada |
+| C1 | **Cerrado**: `UringIO.replies` acotada, replies síncronos inline, cierre/drenado en shutdown, tests |
+| C2 | **Mitigado con decisión**: el contador de admisión sigue global para preservar `max_connections` exacto; padding de cache line respecto de `running`. Métricas por request sí shardeadas (C3) |
+| C3 | **Cerrado**: `ServerMetrics` con shards por thread y snapshot agregado, test concurrente |
+| C4 | **Parcial**: `AsyncJob{Ctx,Cat,Rep}` + function barrier; `handler::Any` y `invokelatest` quedan por `RouteResult` sin tipar y contrato de world-age (documentado como limitación intencional) |
+| C5 | **Cerrado**: engines fijados con `Threads.@threads :static`; `nworkers <= nthreads()`; test de pinneo |
+| C6 | **Cerrado**: documentado `SocketsIO` single-loop + snapshot scratch reusable |
+| C7 | **Cerrado**: caché de Date con campos atómicos acquire/release + test multihilo |
+| Z1 | **Cerrado**: buffer de lectura reusable por conexión en sockets; parciales testeados por acceptance |
+| Z2 | **Cerrado**: `_escape_log_field!` + buffer reutilizable en `AccessLog` bajo lock |
+| Z3 | **Diferido**: `RouteResult.params::Any` / routing tipado (pasada trim) |
+| Z4 | **Cerrado**: `GC.@preserve` + contrato documentado; acceptance con RST y body parcial + chequeo de fd |
+| F1 | **Bloqueado documentado**: JLL pendiente de Yggdrasil 16239 |
+| F2/F3 | **Cerrado**: `ciro_abi_version()` + check en `Backend.__init__` + smoke test |
+| K1/K2/K3/K4 | **Cerrado**: docs resync, CI docs/alloc/bench/thread-single, verificación de backend activo, estado AOT/trim documentado |
+| P1–P3 | **Cerrado**: benchmarks/estándar/informe/plan versionados; `CHANGELOG.md` creado |
+
+Pendientes explícitos para una próxima iteración: JLL (bloqueado externo),
+retiro de `invokelatest` con contrato de world-age y benchmarks de redefinición,
+tipado de `RouteResult`/router (Z3), y AOT/`--trim` real.
