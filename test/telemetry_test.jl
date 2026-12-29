@@ -93,4 +93,23 @@ using Ciro
         @test resp.status == 500
         @test metrics_snapshot(m).exceptions == 1
     end
+
+    @testset "ServerMetrics aggregates thread shards" begin
+        m = ServerMetrics()
+        n = 50
+        tasks = [Threads.@spawn begin
+                     for _ in 1:n
+                         telemetry_request!(m, Methods.GET, "/x", UInt8(1))
+                         telemetry_read!(m, 2)
+                         telemetry_response!(m, Methods.GET, "/x", 200, 3, 0.0)
+                     end
+                 end for _ in 1:8]
+        foreach(wait, tasks)
+        s = metrics_snapshot(m)
+        @test s.requests == 8 * n
+        @test s.responses == 8 * n
+        @test s.status_2xx == 8 * n
+        @test s.bytes_in == 8 * n * 2
+        @test s.bytes_out == 8 * n * 3
+    end
 end
