@@ -38,12 +38,72 @@ jobs:
           sudo apt-get install -y liburing-dev
           make -C lib
       - uses: julia-actions/julia-buildpkg@v1
+      - name: Verify native backend is active (Linux)
+        if: runner.os == 'Linux'
+        run: julia --project=. -e 'using Ciro; Ciro.io_uring_available() || error("io_uring backend unavailable; lib/ciro.so was not built")'
       - uses: julia-actions/julia-runtest@v1
+      - name: Allocation budgets (strict)
+        if: runner.os == 'Linux'
+        run: julia --project=. benchmarks/alloc_bench.jl
       - uses: julia-actions/julia-processcoverage@v1
       - uses: codecov/codecov-action@v7
         if: runner.os == 'Linux'
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
-  # Docs are built locally with Documenter (`docs/make.jl`); a deploy job needs
-  # the gh-pages branch + token setup.
+  docs:
+    name: Docs build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - name: Build documentation
+        run: |
+          julia --project=docs -e 'using Pkg; Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate()'
+          julia --project=docs docs/make.jl
+  threads-single:
+    name: Julia ${{ matrix.version }} - single thread
+    runs-on: ubuntu-latest
+    env:
+      JULIA_NUM_THREADS: 1
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v3
+      - name: Build native io_uring backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liburing-dev
+          make -C lib
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1
+  bench-informational:
+    name: End-to-end benchmark (informational)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - name: Build native io_uring backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liburing-dev
+          make -C lib
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Run benchmark (does not gate)
+        run: |
+          julia --project=. benchmarks/e2e_bench.jl --backend=uring --threads=4 --connections=32 --duration=2 --warmup=1
+          julia --project=. benchmarks/e2e_bench.jl --backend=sockets --threads=4 --connections=32 --duration=2 --warmup=1
