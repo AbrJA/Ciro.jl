@@ -21,11 +21,11 @@ counters for metrics and tests.
     streaming responses and `shutdown_timeout` bounds connection draining, not
     running handler tasks. Enforce timeouts inside handlers for external calls.
 """
-struct AsyncJob
+struct AsyncJob{Ctx,Cat,Rep}
     handler :: Any
-    ctx     :: RequestContext
-    catcher :: Any
-    reply   :: Any
+    ctx     :: Ctx
+    catcher :: Cat
+    reply   :: Rep
 end
 
 mutable struct AsyncExecutor <: AbstractExecutor
@@ -119,6 +119,23 @@ function stop_executor!(ex::AsyncExecutor)
     return ex
 end
 
+@noinline function _execute_job(job::AsyncJob{Ctx,Cat,Rep}) where {Ctx,Cat,Rep}
+    ctx = job.ctx
+    catcher = job.catcher
+    reply = job.reply
+    return try
+        # Workers live across many `start!`/`stop!` cycles, so run user code
+        # in the latest world instead of the one captured at spawn.
+        r = Base.invokelatest(job.handler, ctx)
+        # `Stream` is handed to the adapter, which frames chunks.
+        r isa Stream ? r : (r isa Response ? r : text(string(r)))
+    catch err
+        Base.invokelatest(intercept, catcher,
+                          err isa Exception ? err : ErrorException(string(err)),
+                          ctx.request)
+    end
+end
+
 function _async_worker(ex::AsyncExecutor, jobs::Channel)
     while ex.running[]
         job = try
@@ -126,21 +143,8 @@ function _async_worker(ex::AsyncExecutor, jobs::Channel)
         catch
             break
         end
-        handler = job.handler
-        ctx = job.ctx
-        catcher = job.catcher
+        response = _execute_job(job)
         reply = job.reply
-        response = try
-            # Workers live across many `start!`/`stop!` cycles, so run user
-            # code in the latest world instead of the one captured at spawn.
-            r = Base.invokelatest(handler, ctx)
-            # `Stream` is handed to the adapter, which frames chunks.
-            r isa Stream ? r : (r isa Response ? r : text(string(r)))
-        catch err
-            Base.invokelatest(intercept, catcher,
-                              err isa Exception ? err : ErrorException(string(err)),
-                              ctx.request)
-        end
         Threads.atomic_sub!(ex.pending, 1)
         _telemetry_pending!(ex, -1)
         try
