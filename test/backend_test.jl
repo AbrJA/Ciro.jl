@@ -180,6 +180,25 @@ const LIB_AVAILABLE = Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
             free_connection!(c3)
         end
 
+        @testset "Engine cleanup hook runs on fatal error" begin
+            called = Ref(false)
+            closed_during_hook = Ref(false)
+            running = Threads.Atomic{Bool}(true)
+            factory = function (engine, tid)
+                wake_engine!(engine)
+                handler = _ -> error("fatal engine error")
+                on_close = eng -> begin
+                    called[] = true
+                    closed_during_hook[] = (eng.ptr == C_NULL)
+                end
+                return handler, nothing, () -> true, on_close
+            end
+            @test_throws ErrorException run_eventloop_threaded!(factory, 0;
+                nthreads=1, host="127.0.0.1", backlog=16, queue_depth=16, running)
+            @test called[]
+            @test !closed_during_hook[]   # fallback close_engine! runs after hook
+        end
+
         @testset "Engine loops stay pinned to one thread" begin
             if Threads.nthreads() < 2
                 @test_skip true

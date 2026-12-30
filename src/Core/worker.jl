@@ -497,7 +497,7 @@ function _start_uring_workers(server::Server, queue_depth::Int, nworkers::Int)
         handler = event -> _handle_event(io, event, accept_conn)
         tick = () -> _worker_tick!(io)
         drain = () -> _drain_done(io)
-        on_close = _ -> _stop_wake!(io)
+        on_close = eng -> _close_uring_io!(io, eng)
         return handler, tick, drain, on_close
     end
 
@@ -677,24 +677,73 @@ function _drain_connections!(io::UringIO)
     return
 end
 
+"""Close the reply queue and fail buffered stream handshakes so blocked workers
+wake up instead of waiting on a dead engine."""
+function _close_reply_queue!(io::UringIO)
+    io.replies_closed && return
+    io.replies_closed = true
+    isopen(io.replies) && close(io.replies)
+    while isready(io.replies)
+        msg = try
+            take!(io.replies)
+        catch
+            break
+        end
+        _close_ack(msg)
+    end
+    return
+end
+
 """Drain predicate for the event loop: true once every connection is released.
 Closing the reply queue at that point wakes any worker blocked on `put!`
 (its reply is for a gone connection) and fails buffered stream handshakes."""
 function _drain_done(io::UringIO)::Bool
     isempty(io.states) || return false
-    if !io.replies_closed
-        io.replies_closed = true
-        isopen(io.replies) && close(io.replies)
-        while isready(io.replies)
-            msg = try
-                take!(io.replies)
-            catch
-                break
-            end
-            _close_ack(msg)
+    _close_reply_queue!(io)
+    return true
+end
+
+"""Final teardown for one engine (normal drain or fatal loop error).
+
+Ordering matters: first stop wake syscalls and unblock workers, then tear down
+the ring (`close_engine!`) while pending SQEs still reference connection
+buffers, and only then close fds/free pending buffers/conn_t and pooled native
+connections. Called from the factory's `on_close` hook before the driver's
+idempotent final `close_engine!`."""
+function _close_uring_io!(io::UringIO, engine::Engine)
+    _stop_wake!(io)
+    _close_reply_queue!(io)
+    # Ring exit cancels/drops pending SQEs before any conn_t/buffer is freed.
+    close_engine!(engine)
+    for st in _uring_snapshot!(io)
+        try
+            http_finalize(io, st)
+        catch
+            try io_close(io, st) catch end
+            try io_release(io, st) catch end
         end
     end
-    return true
+    # Defensive: close any entry not tied to a live state.
+    if !isempty(io.entries)
+        for (_, entry) in collect(io.entries)
+            entry.pending !== nothing && release!(io.buf_pool, entry.pending.buf)
+            entry.fd_open && close_fd!(entry.fd)
+        end
+        empty!(io.entries)
+    end
+    if io.accept_conn !== nothing
+        free_connection!(io.accept_conn)
+        io.accept_conn = nothing
+        io.accept_armed = false
+    end
+    for conn in io.conn_pool.pool
+        free_connection!(conn)
+    end
+    empty!(io.conn_pool.pool)
+    empty!(io.buf_pool.pool)
+    empty!(io.free)
+    empty!(io.scratch)
+    return
 end
 
 """Close connections past their phase deadline (idle, headers or body timeout)."""

@@ -50,6 +50,9 @@ Ciro.jl
   until the event loop flushes (or fails) the chunk.
 - Shutdown drains in-flight writes/streams until `shutdown_timeout`, then
   retires remaining connections and closes the reply queue to unblock workers.
+  On fatal engine errors the `on_close(engine)` hook quiesces wakes, exits the
+  ring before freeing connection buffers, finalizes active connections and
+  frees pooled native `conn_t` objects.
 
 ## Native ABI
 

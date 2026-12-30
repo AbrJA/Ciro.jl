@@ -82,6 +82,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   and stream chunks no longer wait for the 5 ms completion-wait timeout when
   the loop is otherwise idle; `io_post!`/`_UringSink` centralize all outbound
   messages.
+- Fatal engine cleanup: `run_eventloop_threaded!` accepts an optional 4-tuple
+  factory `on_close(engine)` hook; the uring adapter stops wake syscalls, exits
+  the ring first (cancelling pending SQEs), then finalizes active connections
+  (fds, pending buffers, `conn_t`) and frees pooled native connections so a
+  fatal loop error does not leak resources.
 - `write_timeout_ms` (default `30_000`, `0` disables): ordinary response
   writes now get a write-phase deadline on both backends (fixing the stale
   header/body deadline during `:writing`); the Sockets adapter marks the write

@@ -687,4 +687,32 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         @test Ciro.Core._drain_done(io) == true
         @test !isopen(io.replies)
     end
+
+    @testset "uring engine teardown finalizes active connections" begin
+        if Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
+            router = Trie()
+            server = Server(; router)
+            engine = Ciro.Backend.init_engine(0)
+            @test engine !== nothing
+            io = Ciro.Core.UringIO(server, engine; reply_capacity=2)
+            conn = Ciro.Backend.create_connection()
+            fd = ccall(:open, Cint, (Cstring, Cint), "/dev/null", 0)
+            @test fd >= 0
+            st = Ciro.HTTP.HTTPConn(conn)
+            io.states[conn.ptr] = st
+            io.entries[conn.ptr] = Ciro.Core.ConnEntry(Cint(fd), true, nothing)
+            Threads.atomic_add!(server.runtime.conn_count, 1)
+            io.accept_conn = Ciro.Backend.create_connection()
+
+            Ciro.Core._close_uring_io!(io, engine)
+            @test engine.ptr == C_NULL
+            @test isempty(io.states)
+            @test isempty(io.entries)
+            @test isempty(io.conn_pool.pool)
+            @test io.accept_conn === nothing
+            @test server.runtime.conn_count[] == 0
+            # The connection fd was closed (F_GETFD returns -1/EBADF).
+            @test ccall(:fcntl, Cint, (Cint, Cint), Cint(fd), Cint(1)) == -1
+        end
+    end
 end
