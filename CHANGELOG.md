@@ -82,16 +82,24 @@ adheres to [Semantic Versioning](https://semver.org/).
   and stream chunks no longer wait for the 5 ms completion-wait timeout when
   the loop is otherwise idle; `io_post!`/`_UringSink` centralize all outbound
   messages.
+- Async request boundary uses a compact owned snapshot (`_async_request_context`:
+  one byte copy + header/target views into it, Trie params kept as ranges)
+  instead of materializing every method/target/header/body string. Async
+  keep-alive throughput +11–30% and CPU/request −15–20% in external tests;
+  `copy(ctx)` public behavior is unchanged.
+- `benchmarks/ciro_bench.jl` supports `CIRO_EXECUTOR=sync|async` and
+  `benchmarks/http_loadgen.rs` replaces the close-only helper with close and
+  keep-alive modes for request-path profiling.
 - Lazy `TCP_NODELAY`: the uring adapter no longer issues `setsockopt` on every
   accepted socket; it enables `TCP_NODELAY` on the first keep-alive request
   (`io_keepalive!`), so `Connection: close` one-shots skip the syscall
   (~4–6% less server CPU per connection) while keep-alive behavior is
   unchanged.
 - Close-mode profiling artifacts: `CIRO_WORKERS` in `ciro_bench.jl`,
-  `benchmarks/close_loadgen.rs` (minimal Rust connect/read-EOF load generator)
-  and fair CPU-pinning results in `docs/BENCHMARKS.md` (the earlier khttp
-  close lead was a pinning/thread-count artifact; equal-core throughput is
-  parity).
+  `benchmarks/http_loadgen.rs` (minimal Rust HTTP/1.1 close/keep-alive load
+  generator) and fair CPU-pinning results in `docs/BENCHMARKS.md` (the earlier
+  khttp close lead was a pinning/thread-count artifact; equal-core throughput
+  is parity).
 - Fatal engine cleanup: `run_eventloop_threaded!` accepts an optional 4-tuple
   factory `on_close(engine)` hook; the uring adapter stops wake syscalls, exits
   the ring first (cancelling pending SQEs), then finalizes active connections

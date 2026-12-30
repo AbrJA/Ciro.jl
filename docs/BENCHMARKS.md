@@ -152,7 +152,7 @@ queda pendiente sin `-EAGAIN` espurio, sin hilos `io-wq`, y completa con
 Objetivo: atribuir el costo por conexión de uring. No hay `perf` instalado en
 este host; se usó `oha` + `/proc/<pid>/stat` (user/sys) y ablaciones
 temporales con un generador Rust mínimo de connect/send/read-EOF
-(`benchmarks/close_loadgen.rs`, compilar con `rustc -O`), porque el cliente de
+(`benchmarks/http_loadgen.rs`, compilar con `rustc -O`), porque el cliente de
 `oha` satura a ~100–102k conn/s con 4 cores físicos y tapa diferencias del
 servidor. Pinneo: servidor CPUs 0-3, cliente 4-7,12-15; Julia `--threads=4`,
 `CIRO_WORKERS=1/2/4`.
@@ -196,7 +196,47 @@ Conclusiones:
   path sync/async (`_build_request`, `AsyncJob`, `invokelatest`), no más
   micro-optimizaciones de accept/close.
 
-## 7. Cómo registrar cambios
+## 7. Request path sync vs async (2026-12-30)
+
+Comando (mismo pinneo; `http_loadgen.rs --mode keepalive --threads 128`;
+server `CIRO_WORKERS=2|4`, `CIRO_EXECUTOR=sync|async`, `CIRO_ASYNC_WORKERS=2`,
+Julia `--threads=4`):
+
+```sh
+CIRO_PORT=18500 CIRO_BACKEND=uring CIRO_WORKERS=2 CIRO_EXECUTOR=async \
+  CIRO_ASYNC_WORKERS=2 taskset -c 0-3 julia --threads=4 --project=. benchmarks/ciro_bench.jl
+taskset -c 4-7,12-15 /tmp/http_loadgen --port 18500 --mode keepalive \
+  --threads 128 --duration 3
+```
+
+| Config | req/s | CPU servidor (µs/req) |
+|---|---:|---:|
+| sync, 2 engines | 298–305k | 4.33–4.44 |
+| sync, 4 engines | 472–483k | 4.58–4.64 |
+| async, 2 engines, baseline | 174–176k | 16.2–16.35 |
+| async, 2 engines, compact snapshot | 219–227k | 13.1–13.37 |
+| async, 3 engines (`workers=4`→3), baseline | 300.7k | 10.18 |
+| async, 3 engines, compact snapshot | 333–338k | 8.58–8.75 |
+| async, 2/3 engines, no-copy ablation (upper bound) | 223.9k / 351.7k | 13.06 / 8.25 |
+
+Ablaciones y costos (2/3 engines):
+- `copy(RequestContext)` completo: ~2.0 µs y ~1.2 KB por request; con el
+  snapshot compacto (`_async_request_context`: una copia de bytes + vistas +
+  params como rangos) baja a ~0.22 µs. El snapshot recupera ~80% del techo
+  no-copy: +25–30% throughput en 2 engines, +11–12% en 3 engines, ~15–20%
+  menos CPU/request.
+- Quitar `Base.invokelatest` (ablación temporal): ~4–6% CPU async (83 ns por
+  llamada, 2 por request), sin ganancia grande; **no se removió** por el
+  contrato de world-age/hot-reload.
+- Microbench sync: `_build_request` ~257 ns / 272 B, `dispatch` ~188 ns,
+  handler directo ~38 ns, `serialize_response!` ~86 ns. Tipar `RouteResult`
+  no ataca el mayor costo (`_build_request`/syscall/io_uring) y el dispatch
+  dinámico pesa ~4% del CPU de request; se deja para una pasada posterior con
+  números de un routing compilado real.
+- En async el costo residual dominante es el handoff worker↔loop (`Channel`,
+  wake eventfd, scheduler/GC), no `AsyncJob`/`invokelatest` puntuales.
+
+## 8. Cómo registrar cambios
 
 Toda optimización o cambio de hot path debe acompañarse de:
 

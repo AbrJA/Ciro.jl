@@ -9,7 +9,8 @@ module Runtime
 using ..Interface
 using ..Interface: Request, RequestContext, Response, RouteResult,
                    matched, not_found, method_not_allowed, Methods, text, fail,
-                   route, route!, execute!, intercept, _safe_intercept
+                   route, route!, execute!, intercept, _safe_intercept,
+                   _async_request_context
 import ..Interface: execute!, isasync, start_executor!, stop_executor!
 import PicoHTTPParser
 
@@ -151,7 +152,7 @@ function dispatch_async(router::AbstractRouter, executor::AbstractExecutor,
 
     # Copy-on-escape: the request's views die when the connection buffer is
     # advanced, which the caller does right after this function returns.
-    ctx = copy(RequestContext(request, result.params))
+    ctx = _async_request_context(request, result.params)
     return _submit_async!(executor, catcher, result.handler, ctx, reply)
 end
 

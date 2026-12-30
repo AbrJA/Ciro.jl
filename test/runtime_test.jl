@@ -1,6 +1,7 @@
 using Test
 using Ciro
 using Ciro.Runtime: dispatch, dispatch_async
+using Ciro.HTTP: HTTPConn, _build_request, parse_request_head!, head_length
 using PicoHTTPParser
 
 struct ThrowingCatcher <: AbstractCatcher end
@@ -295,6 +296,48 @@ Ciro.Interface.intercept(::ThrowingCatcher, err, req) = error("catcher down")
         @test take!(replies2).status == 503
         @test Ciro.Runtime.pending_count(ex2) == 0
         @test Ciro.Runtime.shed_count(ex2) == 1
+    end
+
+    @testset "Async snapshot owns parsed request views" begin
+        entered = Channel{Nothing}(1)
+        gate = Channel{Nothing}(1)
+        router = Trie()
+        post!(router, "/echo/:id", ctx -> begin
+            put!(entered, nothing)
+            take!(gate)
+            text(string(param(ctx, :id), "|", header(ctx, "Host"), "|",
+                        path(ctx), "|", String(raw_body(ctx))))
+        end)
+        raw = Vector{UInt8}(
+            "POST /echo/42?x=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\nabc")
+        st = HTTPConn(nothing)
+        append!(st.rbuf, raw)
+        st.rlen = length(raw)
+        @test parse_request_head!(st.hbuf, st.rbuf) === :done
+        st.header_len = head_length(st.hbuf)
+        st.body_need = 3
+        req = _build_request(st)
+
+        ex = AsyncExecutor(worker_threads=1)
+        start_executor!(ex)
+        replies = Channel{Any}(1)
+        try
+            @test dispatch_async(router, ex, DefaultCatcher(), req,
+                                 r -> put!(replies, r), st.captures) === true
+            @test timedwait(() -> isready(entered), 5.0) == :ok
+            take!(entered)
+            # Mutate/overwrite the connection buffer while the handler waits:
+            # the async snapshot must be unaffected.
+            fill!(st.rbuf, UInt8('X'))
+            put!(gate, nothing)
+            @test timedwait(() -> isready(replies), 5.0) == :ok
+            resp = take!(replies)
+            @test resp.status == 200
+            @test String(resp.body) == "42|example.com|/echo/42|abc"
+        finally
+            put!(gate, nothing)
+            stop_executor!(ex)
+        end
     end
 
     @testset "Catcher failures degrade to 500 without killing workers" begin

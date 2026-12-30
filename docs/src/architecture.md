@@ -40,10 +40,12 @@ Ciro.jl
   reply queue are owned by that worker; engine tasks are pinned to a Julia
   thread with `Threads.@threads :static` (`nworkers <= Threads.nthreads()`),
   so state is never shared across threads except the explicit channels.
-- `AsyncExecutor` runs handlers on a bounded set of worker tasks. Requests are
-  copied before crossing the boundary; replies/stream chunks come back through
-  a bounded per-engine queue (capacity `max_pending + workers + margin`) and
-  are delivered on the event-loop thread with a connection generation check.
+- `AsyncExecutor` runs handlers on a bounded set of worker tasks. Requests cross
+  the boundary as a compact owned snapshot (one byte copy of the head/body plus
+  views and route-param ranges; `copy(ctx)` still materializes plain strings);
+  replies/stream chunks come back through a bounded per-engine queue (capacity
+  `max_pending + workers + margin`) and are delivered on the event-loop thread
+  with a connection generation check.
   Synchronous replies (early 404/405/501 and shed responses) are delivered
   inline on the loop thread instead of entering the queue.
 - Streaming is backpressured per chunk: the worker blocks on an `ack` channel

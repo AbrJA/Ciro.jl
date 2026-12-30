@@ -239,7 +239,14 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
   no son cuellos medibles (≤1–2% o ruido); `TCP_NODELAY` por accept costaba
   ~0.5–0.8 µs/conn y se volvió perezoso para keep-alive (ver
   `docs/BENCHMARKS.md §6`). `oha` en close satura su propio cliente
-  (~100–102k); para escalado del servidor se usó `benchmarks/close_loadgen.rs`.
+  (~100–102k); para escalado del servidor se usó `benchmarks/http_loadgen.rs`.
 - **Bug de deadline derivado**: al ejecutar handlers se limpia el deadline de
   fase (un handler sync lento en sockets con `header_timeout_ms` bajo ya no se
   retira a mitad de `sleep`).
+- **Request path async (medido con cliente externo)**: el snapshot compacto
+  de request (`_async_request_context`) reduce `copy(ctx)` de ~2.0→0.22 µs/req
+  y mejora async keep-alive +11–30% throughput / −15–20% CPU. Ablación de
+  `invokelatest`: solo ~4–6% CPU async (83 ns/llamada ×2); se mantiene por
+  world-age/hot-reload. Microbench sync: build 257 ns/272 B, dispatch 188 ns,
+  handler 38 ns, serialize 86 ns; tipar `RouteResult` queda sin justificar
+  frente al costo de syscalls/io_uring y del mismo `_build_request`.
