@@ -84,7 +84,27 @@ levantados a mano; no es gate de CI.
   parcial, early-413 drain, pinneo/ABI/shards, errores de catcher/logger y
   `Connection: close`).
 
-## 5. Cómo registrar cambios
+## 5. Probe de latencia async tras idle y cadencia SSE
+
+Comando:
+`julia --project=. benchmarks/async_latency_bench.jl --backend=uring --threads=4 --requests=100 --handler-ms=2 --sse-chunks=8 --sse-delay-ms=2`
+
+Mide el camino **worker → event loop** cuando el loop uring está ocioso
+(no hay otro I/O despertándolo). `handler-ms=2` es el trabajo simulado del
+handler async; todo lo que exceda ~2 ms es latencia de wake del loop.
+
+Línea base **antes** del wakeup por eventfd (`IORING_OP_READ`):
+
+| Métrica | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|
+| reply async tras idle (ms) | 5.219 | 5.482 | 6.311 | 57.77 |
+| gap entre chunks SSE (ms), delay esperado 2 ms | 5.066 | 5.283 | — | 5.283 |
+
+El p50 de ~5 ms coincide con el timeout de `wait_completion(; timeout_ms=5)`;
+este probe es el que valida la mejora del wakeup (no el throughput continuo,
+que despierta el loop con I/O de red).
+
+## 6. Cómo registrar cambios
 
 Toda optimización o cambio de hot path debe acompañarse de:
 
