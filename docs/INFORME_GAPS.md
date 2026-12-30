@@ -19,7 +19,7 @@ estructural en el modelo single-writer de los event loops.
 | 1. Medición antes que intuición | Total | Parcial: hay microbench con budgets; falta end-to-end y techos en CI |
 | 2. Arquitectura de concurrencia | Total, con traducción | Base single-writer sólida; gaps en colas, atomics globales, dispatch dinámico |
 | 3. Memoria y zero-copy | Total | Muy avanzada; quedan allocations en sockets/log y verificación de pools |
-| 4. Interoperabilidad y FFI | Parcial | Offsets/structs N/A (API C por accesores); faltan JLL + check de ABI |
+| 4. Interoperabilidad y FFI | Total | Offsets/structs N/A (API C por accesores); JLL nativo (`Ciro_jll` v1.0.0+0) + check de ABI |
 | 5. Correctitud y completitud | Total | Suite fuerte; docs internos desalineados y CI sin docs/bench/soak |
 | 6. Proceso | Total, con tensión | WORKLOG/commits atómicos OK; benchmarks y docs internos estaban ignorados |
 
@@ -88,7 +88,7 @@ Esfuerzo: **S** <0.5d, **M** 0.5–2d, **L** >2d.
 
 | ID | Hallazgo | Evidencia | Prio | Esf |
 |---|---|---|---|---|
-| F1 | Ruta nativa fija `lib/ciro.so` + `isfile`; sin JLL (bloqueado por PR Yggdrasil 16239) | `src/Backend/Backend.jl:18-30`, `lib/build_tarballs.jl` | P1 | M/L |
+| F1 | **Cerrado**: JLL publicado (`Ciro_jll` v1.0.0+0, General); `Backend` prefiere build local o `Ciro_jll.libciro` | `src/Backend/Backend.jl`, `Project.toml`, `lib/build_tarballs.jl` | P1 | M/L |
 | F2 | Sin verificación de ABI/versión al iniciar; `lib/ciro.c` no expone símbolo de versión | `src/Backend/engine.jl:14`, `lib/ciro.c` | P1 | S/M |
 | F3 | Sin smoke test de carga/ABI con mensaje claro ante librería incompatible | `test/backend_test.jl:7` | P1 | S |
 
@@ -117,8 +117,8 @@ Esfuerzo: **S** <0.5d, **M** 0.5–2d, **L** >2d.
 2. **CI**: allocations con gate estricto (deterministas); latencia/throughput en
    job informativo no bloqueante (`continue-on-error: true`) o manual, por ruido
    de runners compartidos.
-3. **FFI**: check de ABI local ahora (`ciro_abi_version()` + smoke test); JLL
-   queda documentado como bloqueado por Yggdrasil 16239, fuera del camino crítico.
+3. **FFI**: check de ABI local (`ciro_abi_version()` + smoke test) y JLL
+   publicado en Yggdrasil/General (`Ciro_jll` v1.0.0+0, primera ABI pública v1).
 4. **`invokelatest`**: al final de Fase 2 / Fase 3, con benchmark end-to-end ya
    funcionando y tests de ciclos `start!`/`stop!`. Tipar `AsyncJob` se evalúa
    antes, sin eliminar `invokelatest` a ciegas.
@@ -146,14 +146,14 @@ informativo en `docs/BENCHMARKS.md`.
 | Z2 | **Cerrado**: `_escape_log_field!` + buffer reutilizable en `AccessLog` bajo lock |
 | Z3 | **Diferido**: `RouteResult.params::Any` / routing tipado (pasada trim) |
 | Z4 | **Cerrado**: `GC.@preserve` + contrato documentado; acceptance con RST y body parcial + chequeo de fd |
-| F1 | **Bloqueado documentado**: JLL pendiente de Yggdrasil 16239 |
+| F1 | **Cerrado**: `Ciro_jll` v1.0.0+0 registrado en General (Linux, ABI v1) |
 | F2/F3 | **Cerrado**: `ciro_abi_version()` + check en `Backend.__init__` + smoke test |
 | K1/K2/K3/K4 | **Cerrado**: docs resync, CI docs/alloc/bench/thread-single, verificación de backend activo, estado AOT/trim documentado |
 | P1–P3 | **Cerrado**: benchmarks/estándar/informe/plan versionados; `CHANGELOG.md` creado |
 
-Pendientes explícitos para una próxima iteración: JLL (bloqueado externo),
-retiro de `invokelatest` con contrato de world-age y benchmarks de redefinición,
-tipado de `RouteResult`/router (Z3), y AOT/`--trim` real.
+Pendientes explícitos para una próxima iteración (histórico; ver auditoría
+post-cierre): retiro de `invokelatest` con contrato de world-age y benchmarks
+de redefinición, tipado de `RouteResult`/router (Z3), y AOT/`--trim` real.
 
 ## Auditoría post-cierre (2026-12-30)
 
@@ -191,28 +191,26 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
 
 ### Pendiente / no completamente implementado
 
-1. **JLL nativo (F1)**: bloqueado por Yggdrasil PR 16239; `build_tarballs.jl`
-   local listo. Hacer el pin actualizado a la ABI pública v1 (`libciro-v1.0.0`).
-2. **Tipado de `RouteResult`/router (Z3) y replies**: `handler::Any`,
+1. **Tipado de `RouteResult`/router (Z3) y replies**: `handler::Any`,
    `params::Any`, `RequestContext` erase; requiere routing compilado. El
    contrato de world-age ya quedó fijado en `start!` con tests de
    redefinición/restart; handler/catcher ya no usan `invokelatest` (solo quedan
    2 usos en replies por request, creados después de los workers).
-3. **AOT/`--trim`**: no soportado/testado. Spike con Julia 1.13.5 `juliac
+2. **AOT/`--trim`**: no soportado/testado. Spike con Julia 1.13.5 `juliac
    --trim=unsafe-warn` sobre una app sockets mínima: 286 errores de trim
    verification (dominados por `repr`/show en errores de registro, `Endpoint`
    dinámico, `RouteResult.handler::Any`/`_invoke`, y path/ABI de la librería
    nativa); el binario compilado falla al ejecutar con `MethodError` en
-   `Endpoint`. Requiere router compilado/estático, limpieza de errores con
-   `repr`/show y estrategia de bundling nativo (JLL o lib explícita).
-4. **Parsers auxiliares**: `parse_content_type`/cookies son split simples
+   `Endpoint`. Requiere router compilado/estático y limpieza de errores con
+   `repr`/show/trim-safe native loading (`Ciro_jll` ya provee el artefacto Linux).
+3. **Parsers auxiliares**: `parse_content_type`/cookies son split simples
    (no manejan `;`/comillas escapadas complejas); multipart es más estricto.
-5. **Cobertura**: fuzz/property determinista y soak mixto ya están en
+4. **Cobertura**: fuzz/property determinista y soak mixto ya están en
    `test/fuzz_test.jl` y `benchmarks/soak.jl` (workflow programado
    `.github/workflows/soak.yml`); falta soak de horas local/manual y más
    `@inferred` guards fuera de routing; tests nativos corren solo en Linux
    (por diseño del backend).
-6. **Extras fuera de alcance 0.1.0**: TLS, HTTP/2, WebSockets, static files;
+5. **Extras fuera de alcance 0.1.0**: TLS, HTTP/2, WebSockets, static files;
    documentados como no implementados.
 
 ### Cerrado en la pasada post-auditoría (2026-12-30)
@@ -283,4 +281,10 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
   generic del router) se ejecuta en la suite con seeds fijas; `benchmarks/soak.jl`
   mezcla tráfico/abusos y valida drenaje, fd/RSS y `/status`; workflow
   programado/extendido en `.github/workflows/soak.yml`.
-- **Spike AOT/`--trim`**: documentado en pendiente 3; no habilitado en 0.1.0.
+- **JLL y ABI pública (F1)**: Yggdrasil PR 16239 mergeado (receta con
+  `tag = "libciro-v$(version)"` y pin `3185bfb`) y `Ciro_jll` v1.0.0+0
+  registrado en General (UUID `8eff2080-dfa5-55ce-9f09-9d8d12b2a0cb`, sólo
+  artefactos Linux); `Ciro.jl` depende de `Ciro_jll = "1"`, `Backend` prefiere
+  `lib/ciro.so` local o cae a `Ciro_jll.libciro`, ABI pública renumerada a 1 en
+  `lib/ciro.c`/`Backend`, y CI tiene job `jll-linux` sin build local.
+- **Spike AOT/`--trim`**: documentado en pendiente 2; no habilitado en 0.1.0.

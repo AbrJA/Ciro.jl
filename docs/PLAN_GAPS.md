@@ -135,8 +135,9 @@ Objetivo: colas acotadas explícitas, sin data races, menos contención global.
   tipado y handler/catcher directos. Quedan 2 `Base.invokelatest` solo para
   replies por request (callbacks creados después de los workers), documentado
   en `architecture.md`/`CHANGELOG.md`.
-- [x] **3.5 (F1)** Dejar JLL documentado como bloqueado (Yggdrasil 16239) en
-  `INFRA_BLOCKED_FEATURES`/README; no bloquear el camino crítico.
+- [x] **3.5 (F1)** JLL nativo: receta Yggdrasil mergeada (PR 16239) y
+  `Ciro_jll` v1.0.0+0 registrado en General; `Backend` prefiere `lib/ciro.so`
+  local o `Ciro_jll.libciro`; CI job `jll-linux` sin build local.
 - Salida: `G5`, `G1`, `G2`, `G4`; sin allocations nuevas en hot path.
 
 ## Fase 4 — Cierre: correctitud, soak y docs
@@ -183,10 +184,10 @@ Objetivo: colas acotadas explícitas, sin data races, menos contención global.
   rechazos chunked/400/431, `AccessLog` single-write, fuzz/property + soak
   (`test/fuzz_test.jl`, `benchmarks/soak.jl`, workflow programado) y
   world-age fijado en `start!` con `AsyncJob` tipado (handler/catcher sin
-  `invokelatest`; replies con `invokelatest` documentado). Quedan JLL
-  (bloqueado), tipado `RouteResult`/router (compiled router) y AOT/`--trim`
-  (spike documentado: requiere compiled router + limpieza trim + bundling
-  nativo).
+  `invokelatest`; replies con `invokelatest` documentado). JLL cerrado
+  (`Ciro_jll` v1.0.0+0); quedan tipado `RouteResult`/router (compiled router) y
+  AOT/`--trim` (spike documentado: requiere compiled router + limpieza trim +
+  native loading trim-safe; `Ciro_jll` ya provee el artefacto Linux).
 
 ## Orden y dependencias
 

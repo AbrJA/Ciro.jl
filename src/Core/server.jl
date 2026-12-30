@@ -192,8 +192,9 @@ path (hook failures are logged).
 
 `nworkers` defaults to `nthreads()` for `:uring` and `1` for `:sockets` (the
 Sockets backend uses a single accept loop and ignores `nworkers`). With
-`backend=:auto`, io_uring is chosen on Linux when `lib/ciro.so` is present and
-the portable Sockets backend is used otherwise.
+`backend=:auto`, io_uring is chosen on Linux when a local `lib/ciro.so` or the
+`Ciro_jll` artifact is available, and the portable Sockets backend is used
+otherwise.
 
 !!! note
     SIGTERM cannot be intercepted by ordinary Julia code; send SIGINT instead

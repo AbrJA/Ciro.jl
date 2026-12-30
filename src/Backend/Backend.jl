@@ -13,9 +13,21 @@ Design principles:
 """
 module Backend
 
-# Library path (module-level const required by ccall + juliac)
-# In production this becomes Ciro_jll.libciro
-const _LIB = normpath(joinpath(@__DIR__, "..", "..", "lib", "ciro.so"))
+import Ciro_jll
+
+# A checkout build (development/source-build CI) takes precedence; registry
+# installs have no lib/ciro.so in the source tree and use the Linux Ciro_jll
+# artifact. Non-Linux platforms have no Ciro_jll wrapper and use only Sockets.
+const _LOCAL_LIB = normpath(joinpath(@__DIR__, "..", "..", "lib", "ciro.so"))
+const _LIB = if !isfile(_LOCAL_LIB) && Sys.islinux() &&
+                Ciro_jll.is_available() && isdefined(Ciro_jll, :libciro) &&
+                !isempty(Ciro_jll.libciro)
+    Ciro_jll.libciro
+else
+    _LOCAL_LIB
+end
+const _LIB_SOURCE = _LIB === _LOCAL_LIB ? :local : :jll
+const _NATIVE_HINT = "Install/update Ciro_jll or build the checkout with: cd lib && make"
 
 """
     _LIB_AVAILABLE
@@ -37,21 +49,19 @@ function _load_native!()
     _NATIVE_ABI[] = 0
     _NATIVE_ERROR[] = ""
     if !isfile(_LIB)
-        _NATIVE_ERROR[] = "Ciro: native library not found at $_LIB. " *
-                          "Compile with: cd lib && make"
+        _NATIVE_ERROR[] = "Ciro: native library not found at $_LIB. $_NATIVE_HINT"
         return nothing
     end
     version = try
         Int(ccall((:ciro_abi_version, _LIB), Cint, ()))
     catch err
         _NATIVE_ERROR[] = "Ciro: native library at $_LIB failed the ABI check " *
-                          "($(sprint(showerror, err))). Rebuild with: cd lib && make"
+                          "($(sprint(showerror, err))). $_NATIVE_HINT"
         return nothing
     end
     if version != _EXPECTED_ABI_VERSION
         _NATIVE_ERROR[] = "Ciro: native library ABI version $version at $_LIB does " *
-                          "not match expected $_EXPECTED_ABI_VERSION. " *
-                          "Rebuild with: cd lib && make"
+                          "not match expected $_EXPECTED_ABI_VERSION. $_NATIVE_HINT"
         return nothing
     end
     _NATIVE_ABI[] = version
@@ -78,7 +88,7 @@ abi_version()::Int = _NATIVE_ABI[]
 function native_library_error()::String
     _LIB_AVAILABLE[] && return ""
     isempty(_NATIVE_ERROR[]) || return _NATIVE_ERROR[]
-    return "Ciro: native library not found at $_LIB. Compile with: cd lib && make"
+    return "Ciro: native library not found at $_LIB. $_NATIVE_HINT"
 end
 
 include("types.jl")

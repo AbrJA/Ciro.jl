@@ -40,7 +40,8 @@ jobs:
       - uses: julia-actions/julia-buildpkg@v1
       - name: Verify native backend is active (Linux)
         if: runner.os == 'Linux'
-        run: julia --project=. -e 'using Ciro; Ciro.io_uring_available() || error("io_uring backend unavailable; lib/ciro.so was not built")'
+        run: |
+          julia --project=. -e 'using Ciro; Ciro.Backend._LIB_SOURCE === :local || error("expected checkout lib/ciro.so"); Ciro.io_uring_available() || error("io_uring backend unavailable; lib/ciro.so was not built")'
       - uses: julia-actions/julia-runtest@v1
       - name: Allocation budgets (strict)
         if: runner.os == 'Linux'
@@ -51,6 +52,31 @@ jobs:
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
+  jll-linux:
+    name: Ciro_jll Linux - Julia ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    env:
+      JULIA_NUM_THREADS: 4
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1'
+          - 'lts'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Verify Ciro_jll backend (no local library built)
+        run: |
+          julia --project=. -e 'using Ciro; Ciro.Backend._LIB_SOURCE === :jll || error("expected Ciro_jll artifact, got $(Ciro.Backend._LIB_SOURCE)"); Ciro.io_uring_available() || error("io_uring backend unavailable via Ciro_jll"); Ciro.Backend.abi_version() == 1 || error("unexpected native ABI")'
+      - name: Native backend tests via Ciro_jll
+        run: julia --project=. test/backend_test.jl
+      - name: Wire smoke via Ciro_jll
+        run: julia --project=. benchmarks/e2e_bench.jl --backend=uring --threads=4 --connections=8 --duration=1 --warmup=0
   docs:
     name: Docs build
     runs-on: ubuntu-latest

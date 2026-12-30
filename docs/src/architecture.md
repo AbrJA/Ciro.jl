@@ -19,8 +19,10 @@ Core        Server: config + runtime state, UringIO/SocketsIO adapters,
 The strict include order is documented in `src/Ciro.jl`
 (`Interface → Backend → Router → Runtime → HTTP → Core`). The HTTP layer talks
 to an adapter only through the `AbstractIO` interface, and both `UringIO` and
-`SocketsIO` run the same wire acceptance suite. `Backend` loads even when
-`lib/ciro.so` is absent; `:auto` then falls back to `:sockets`.
+`SocketsIO` run the same wire acceptance suite. `Backend` loads even when no
+native library is available; on Linux it prefers a checkout `lib/ciro.so` and
+otherwise uses `Ciro_jll.libciro`, and `:auto` falls back to `:sockets` when
+neither is available.
 
 ## Module Structure
 
@@ -62,18 +64,21 @@ Ciro.jl
 
 ## Native ABI
 
-`Backend.__init__` loads `lib/ciro.so` only if `ciro_abi_version()` matches the
-Julia-side `_EXPECTED_ABI_VERSION`; otherwise `using Ciro` warns and `:auto`
-uses the portable sockets backend. Changing C signatures or layout assumptions
-requires bumping the version in `lib/ciro.c` and `src/Backend/Backend.jl`.
-Buffers passed to `queue_write!` must stay alive until their write CQE
-(`GC.@preserve` plus pending-write ownership); never release a pooled buffer
-before the final completion.
+`Backend.__init__` loads a checkout `lib/ciro.so` if present, otherwise
+`Ciro_jll.libciro` on Linux, and only uses the library if `ciro_abi_version()`
+matches the Julia-side `_EXPECTED_ABI_VERSION`; otherwise `using Ciro` warns
+and `:auto` uses the portable sockets backend. `Ciro_jll` is versioned
+independently from Ciro.jl; its major tracks native ABI compatibility (first
+public ABI is 1, `Ciro_jll` v1.0.0). Changing C signatures or layout
+assumptions requires bumping the version in `lib/ciro.c` and
+`src/Backend/Backend.jl`. Buffers passed to `queue_write!` must stay alive
+until their write CQE (`GC.@preserve` plus pending-write ownership); never
+release a pooled buffer before the final completion.
 
 ## Testing and measurement
 
 ```bash
-(cd lib && make)   # required for the io_uring backend
+(cd lib && make)   # optional: test local C changes; Linux otherwise uses Ciro_jll
 JULIA_NUM_THREADS=4 julia --project=. -e 'using Pkg; Pkg.test()'
 julia --project=. benchmarks/alloc_bench.jl   # strict allocation budgets
 julia --project=. benchmarks/e2e_bench.jl     # informational latency/throughput
@@ -90,18 +95,19 @@ mixed-traffic soak against both backends.
 
 ## Status and Limitations
 
-- io_uring is Linux-only and needs the native library; `backend=:auto` falls
-  back to Sockets elsewhere. The Sockets backend uses one `@async` accept loop
-  (ignores `nworkers`) and blocking writes without a send timeout.
-- JLL binary distribution is not wired yet (pending the Yggdrasil recipe);
-  builds use `lib/ciro.so` from the checkout.
+- io_uring is Linux-only; `backend=:auto` falls back to Sockets elsewhere. The
+  Sockets backend uses one `@async` accept loop (ignores `nworkers`) and bounds
+  ordinary response writes with `write_timeout_ms`.
+- The Linux native library is distributed via `Ciro_jll` (v1.0.0+0, ABI 1); a
+  checkout `lib/ciro.so` takes precedence during development. Other platforms
+  use Sockets and do not load a native library.
 - AOT/`--trim` is not supported or tested in 0.1.0; the package relies on
   normal Julia compilation/precompilation. A `juliac --trim=unsafe-warn` spike
   reports unresolved dynamic calls (`Endpoint` construction,
-  `RouteResult.handler/params::Any`, error-path `repr`/show and native-library
-  loading/ABI error formatting) and its binary fails at runtime. Making this
-  work requires a compiled/static router path and a native-library bundling
-  strategy (JLL or explicit bundle).
+  `RouteResult.handler/params::Any`, error-path `repr`/show and trim-safe
+  native-loading/error formatting) and its binary fails at runtime. Making
+  this work requires a compiled/static router path and trim-safe error/loading
+  paths (`Ciro_jll` already provides the Linux artifact).
 - Handler/catcher code is pinned to the world age at `start!`: redefine a
   handler and `stop!`/`start!` to activate it. Per-request reply callbacks
   remain latest-world via `Base.invokelatest`; dynamic router fields

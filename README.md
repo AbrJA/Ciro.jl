@@ -27,9 +27,10 @@ often streamed.
 ## Requirements
 
 - Julia 1.10 or newer.
-- For the io_uring backend: Linux with liburing and a C compiler. The Sockets
-  backend has no native dependencies and is selected automatically on Windows
-  and macOS.
+- On Linux, the io_uring backend uses the prebuilt `Ciro_jll` artifact
+  (liburing included), so no compiler or system liburing is required. The
+  portable Sockets backend has no native dependencies and is selected
+  automatically on Windows and macOS.
 
 ## Installation
 
@@ -38,10 +39,12 @@ using Pkg
 Pkg.add(url="https://github.com/AbrJA/Ciro.jl")
 ```
 
-On Linux, build the native library to enable the io_uring backend:
+On Linux, `Ciro_jll` provides the native io_uring library automatically. To
+develop or test the C source in a checkout, build it locally (`lib/ciro.so`
+takes precedence over `Ciro_jll`):
 
 ```bash
-sudo apt install liburing-dev   # Ubuntu/Debian
+sudo apt install liburing-dev   # Ubuntu/Debian, only for local C builds
 cd lib && make
 ```
 
@@ -76,15 +79,17 @@ start!(server)
 
 ## Status and Limitations
 
-- io_uring is Linux-only and needs the native library; `backend=:auto` falls
-  back to Sockets elsewhere. The Sockets backend uses one `@async` accept loop
-  (ignores `nworkers`) and blocking writes without a send timeout.
-- The native library is ABI-checked at load time (`ciro_abi_version`); a JLL
-  binary distribution is still pending (build with `make -C lib`).
+- io_uring is Linux-only; `backend=:auto` falls back to Sockets elsewhere.
+  The Sockets backend uses one `@async` accept loop (ignores `nworkers`) and
+  bounds ordinary response writes with `write_timeout_ms`.
+- The native library is ABI-checked at load time (`ciro_abi_version`) and
+  distributed on Linux via `Ciro_jll`; a local checkout build at `lib/ciro.so`
+  takes precedence during development.
 - io_uring engines are pinned one per Julia thread, so `nworkers` must not
   exceed `Threads.nthreads()`; leave a thread free when using `AsyncExecutor`.
 - AOT/`--trim` is not supported or tested in 0.1.0 (a Julia 1.13 `juliac`
-  spike still hits dynamic handler/route dispatch and native-library loading).
+  spike still hits dynamic handler/route dispatch and trim-safe error/loading
+  paths; `Ciro_jll` provides the Linux native artifact).
 - SIGTERM cannot be intercepted by Julia code; stop with `stop!` or SIGINT.
 - HTTP/1.1 only; no TLS or HTTP/2 (terminate TLS at a reverse proxy).
 - Streaming and SSE require `AsyncExecutor` and hold one worker per open

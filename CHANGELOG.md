@@ -11,6 +11,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Native ABI handshake: `ciro_abi_version()` in `lib/ciro.c` is checked by
   `Backend.__init__`; a missing/mismatched library disables `:uring` with a
   clear warning and `:auto` falls back to `:sockets`.
+- Native io_uring distribution via `Ciro_jll` v1.0.0+0 (Linux, first public ABI
+  version 1). `Backend` prefers a locally built `lib/ciro.so` checkout library
+  and otherwise loads `Ciro_jll.libciro`; `Ciro.jl` requires
+  `[compat] Ciro_jll = "1"`. Linux CI gains a `Ciro_jll` job that runs without
+  building the local library.
 - Versioned gap report, execution plan and benchmark baselines
   (`docs/INFORME_GAPS.md`, `docs/PLAN_GAPS.md`, `docs/BENCHMARKS.md`,
   `benchmarks/`); `.gitignore` now tracks the harness while keeping build and
@@ -137,13 +142,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Known limitations
 
-- JLL binary distribution is still blocked on the Yggdrasil recipe (PR 16239).
+- `Ciro_jll` currently publishes Linux artifacts only; Windows and macOS use the
+  portable Sockets backend.
 - AOT/`--trim` is not supported or tested in 0.1.0. A Julia 1.13 `juliac
   --trim=unsafe-warn` spike currently reports unresolved dynamic calls
   (`Endpoint` construction, `RouteResult.handler/params::Any`, `repr`/show on
-  error paths, native library path/ABI error formatting) and its binary fails at
-  runtime; a compiled/static router and native-library bundling strategy are
-  prerequisites.
+  error paths, trim-safe native-loading error formatting) and its binary fails
+  at runtime; a compiled/static router and trim-safe error/loading paths are
+  prerequisites (`Ciro_jll` provides the Linux artifact).
 - Handler/catcher code runs in the world age captured at `start!`: redefine a
   handler and call `stop!`/`start!` to activate it (per-request reply callbacks
   are still invoked in the latest world).
