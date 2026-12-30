@@ -68,15 +68,21 @@ para detectar colapsos/errores; no para afirmar throughput máximo del servidor.
 `oha`, keep-alive vs `Connection: close`). Requiere `oha` y los servidores
 levantados a mano; no es gate de CI.
 
-## 4. Resultados post-cambios (Fases 1–3)
+## 4. Resultados post-cambios (Fases 1–3 + auditoría)
 
 - `alloc_bench.jl`: sin cambios en los budgets de pipeline (320 B static /
   336 B param); `route static` 32 B y `route param` 144 B en 1.13, 64 B/232 B
   en 1.10 (dentro de budget).
-- `e2e_bench.jl` (8 conexiones, 1 s, `/users/42`): sockets ~52 080 req/s y
-  uring ~47 820 req/s; variación esperable por ruido del cliente libuv.
-- Suite completa: 1357/1357 en Julia 1.13.5 y 1.10.14 (incluye el soak corto
-  de RST/body parcial y los tests de pinneo/ABI/shards).
+- `e2e_bench.jl` post-auditoría (64 conexiones, 2 s, `/users/42`, 4 threads):
+  uring 47 100 req/s (p50 1.168 ms, p99 2.141 ms, 0 errores); sockets
+  47 922 req/s (p50 1.217 ms, p99 2.340 ms, 0 errores). Sin regresión frente
+  a la línea base (~47–48k req/s; el cliente libuv sigue siendo el cuello).
+- `wait_completion`/`poll_completion`: 0 B por llamada con `Ref` locales; se
+  probó guardar los `Ref` en `Engine` y empeoró a 32 B por llamada, por lo que
+  se descartó (medido con `@allocated`).
+- Suite completa: 1443/1443 en Julia 1.13.5 y 1.10.14 (incluye RST/body
+  parcial, early-413 drain, pinneo/ABI/shards, errores de catcher/logger y
+  `Connection: close`).
 
 ## 5. Cómo registrar cambios
 

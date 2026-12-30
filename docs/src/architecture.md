@@ -95,3 +95,10 @@ baselines and methodology live in `docs/BENCHMARKS.md`.
   `stop_executor!` drains queued jobs with `503` but does not wait for running
   handlers, and `stream_timeout_ms` only bounds streaming responses. Enforce
   timeouts inside handlers for external calls.
+- io_uring worker→loop wakeups currently rely on the 5 ms completion-wait
+  timeout (no eventfd/poll-SQE wakeup yet), so async replies and stream chunks
+  can see up to ~5 ms extra idle latency. Early `413` drains a declared
+  `Content-Length` body before closing; chunked-body limit errors close
+  immediately.
+- The portable Sockets adapter uses `Base.wait_readnb`/`readbytes!` for its
+  reusable read path and performs blocking writes without a send timeout.

@@ -153,6 +153,29 @@ Objetivo: colas acotadas explícitas, sin data races, menos contención global.
 - [x] **4.5** Revisión final del checklist de `DESIGN_LESSONS.md` y actualizar
   `INFORME_GAPS.md` con el estado cerrado; números finales en `BENCHMARKS.md`.
 
+## Fase 5 — Auditoría post-cierre (completado 2026-12-30)
+
+- [x] Validación exacta de métodos, request-target, header CTL, params de
+  router (`:String/:Int/:Float64/:UUID`), builders `AbstractString`, SSE
+  CR/LF/NUL, auto-HEAD en wildcards, `Connection: close` de handler/stream.
+- [x] Contención de errores: serialización inválida → 500, catcher/logger
+  seguros, excepciones por conexión aisladas en uring y sockets.
+- [x] `AsyncExecutor`: workers sobreviven a catcher; `pending` no se resetea en
+  restart con handler en vuelo; telemetría pending se publica antes del `put!`.
+- [x] Fix de `io_dispatch_async`: devuelve el `Bool` real y sockets entrega
+  respuestas síncronas (404/405/shed) en el mismo request.
+- [x] `413` temprano drena el body `Content-Length` antes de cerrar (sin RST);
+  test EAGAIN→EOF limpio en acceptance.
+- [x] `BufferPool` no retiene buffers >4× capacidad; `io_release` uring guarda
+  doble finalización; `_submit!` falla fuerte; snapshots scratch en sweeps;
+  `serialize_response!` revalida headers.
+- [x] Tests de regresión agregados; suite 1443/1443 en 1.13.5 y 1.10.14; docs
+  build OK; e2e sin regresión.
+- [ ] **Siguiente iteración (documentado en `INFORME_GAPS.md`)**: wakeup
+  `eventfd`/poll-SQE para replies uring (hoy timeout 5 ms), drain de rechazos
+  chunked, JLL (bloqueado), tipado `RouteResult`/retiro `invokelatest`,
+  AOT/`--trim`, soak/fuzz extendidos.
+
 ## Orden y dependencias
 
 1. Fase 0 → Fase 1 (sin esto no hay línea base ni comparabilidad).
@@ -160,3 +183,5 @@ Objetivo: colas acotadas explícitas, sin data races, menos contención global.
    medido al final.
 3. Fase 3 depende de Fase 1 (benchmarks) para validar C4/Z1/Z2.
 4. Fase 4 cierra gates y docs; el soak de Z4 no bloquea el inicio.
+5. Fase 5 es la pasada de auditoría/validación final; sus pendientes quedan
+   registrados en `INFORME_GAPS.md`.

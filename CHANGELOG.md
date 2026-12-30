@@ -53,6 +53,29 @@ adheres to [Semantic Versioning](https://semver.org/).
   acquire/release fields instead of an unsynchronised `Ref{String}`.
 - Buffers passed to `queue_write!` are explicitly kept alive with
   `GC.@preserve` (alongside pending-write ownership) until their CQE.
+- `Methods.from_string` now matches the exact method token (`GEX`, `POSX`,
+  etc. are `UNKNOWN`/501 instead of being misread as GET/POST).
+- Request targets are validated as origin-form, absolute-form, `*`, or
+  CONNECT authority-form; response/stream header values reject all control
+  characters (RFC 9110 field-value) at construction and again at
+  serialization; `methods.allow_header` uses a precomputed table.
+- Unsynchronized response serialization failures (e.g., mismatched
+  `Content-Length`), throwing catchers/loggers and per-connection errors are
+  contained as `500`/connection close instead of killing an event loop or
+  worker; `AsyncExecutor` workers survive catcher failures and keep pending
+  accounting consistent across `stop!`/`start!` with an in-flight handler.
+- Early `413` on an oversized `Content-Length` drains the declared body before
+  closing (bounded by `body_timeout`), avoiding RST mid-upload; handler/stream
+  `Connection: close` headers are honored.
+- Wildcard `GET` routes auto-generate `HEAD` like static/param routes; invalid
+  route parameter types/names fail at registration; `text`/`html`/`fail`/
+  `redirect` accept any `AbstractString`; SSE event/id/comment values reject
+  CR/LF/NUL injection.
+- Oversized uring response buffers are no longer retained by `BufferPool`;
+  connection sweeps/drain reuse scratch snapshots; `io_uring_submit` errors are
+  surfaced; pool release is guarded against duplicate finalization.
+- `_validate_headers` is re-run before serializing responses, so a mutated
+  mutable header vector cannot inject CRLF on the wire.
 
 ### Known limitations
 
@@ -60,3 +83,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - AOT/`--trim` is not supported or tested in 0.1.0.
 - `Base.invokelatest` removal awaits a documented world-age contract and tests
   for repeated `start!`/`stop!` plus handler redefinition.
+- io_uring worker→loop wakeups rely on the 5 ms completion-wait timeout (no
+  eventfd/poll SQE wakeup yet), so async replies/stream chunks can see up to
+  ~5 ms idle wake latency; chunked-body 413s still close immediately rather
+  than draining (only `Content-Length` early 413 drains).

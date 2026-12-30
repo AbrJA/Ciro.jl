@@ -154,3 +154,67 @@ informativo en `docs/BENCHMARKS.md`.
 Pendientes explícitos para una próxima iteración: JLL (bloqueado externo),
 retiro de `invokelatest` con contrato de world-age y benchmarks de redefinición,
 tipado de `RouteResult`/router (Z3), y AOT/`--trim` real.
+
+## Auditoría post-cierre (2026-12-30)
+
+Validación exhaustiva de features y patrones; suite **1443/1443** en Julia
+1.13.5 y 1.10.14, `alloc_bench` sin regresiones, docs build OK, e2e sin
+regresión (~47–48k req/s a 64 conexiones en ambos backends).
+
+### Corregido en esta pasada
+
+| Hallazgo | Corrección |
+|---|---|
+| `Methods.from_string` aceptaba prefijos (`GEX`→GET, `POSX`→POST) | Comparación exacta del token; tests de todos los prefijos |
+| Request-target no validado (p.ej. `GET not-a-target`) | Se acepta origin/absolute/`*`/authority(CONNECT); resto 400 |
+| Headers de respuesta solo rechazaban CR/LF/NUL | Rechazo de todos los CTL salvo HTAB (RFC 9110) en construcción y serialización; `serialize_response!` revalida un vector mutado |
+| Error de serialización de un `Response` mataba el loop uring | Fallback 500 + `Connection: close` + telemetría de excepción |
+| Catcher/logger que lanzaban podían matar request/worker/start | `_safe_intercept`, `DefaultCatcher` y `_safe_log!`; workers sobreviven |
+| `AsyncExecutor` reiniciado con handler en vuelo dejaba `pending` negativo; gauge pending podía restarse antes de sumarse | No se resetea `pending` en `start!`; telemetría se publica antes del `put!` y se revierte en fallo |
+| `io_dispatch_async` devolvía `true` aunque la respuesta fuera síncrona (404/405/shed) → fase `:awaiting` incorrecta | Devuelve el booleano real; sockets entrega la respuesta síncrona; test keep-alive 404→200 |
+| `413` temprano cerraba en medio de un upload (riesgo de RST) | Se drena el body `Content-Length` declarado antes de cerrar (test EAGAIN→EOF limpio) |
+| Handler/stream con `Connection: close` no cerraba la conexión | Se honra en `_queue_response` y `http_stream_begin`; tests |
+| `HEAD` automático faltaba en rutas wildcard | `_head_endpoint` compartido también para `*`; tests |
+| Tipos/nombres inválidos de parámetros se aceptaban silenciosamente | Validación en registro (`:String/:Int/:Float64/:UUID`) |
+| Builders solo aceptaban `String` | Aceptan `AbstractString` preservando el tipo |
+| SSE permitía inyectar campos con CR/LF | Rechazo de CR/LF/NUL en `event`, `id` y comentarios |
+| `BufferPool` retenía buffers gigantes para siempre | No se devuelven al pool si superan 4× la capacidad |
+| `io_release` uring podía ejecutarse dos veces | Guarda `haskey` como sockets |
+| Errores de `io_uring_submit` se ignoraban | `_submit!` falla fuerte; el evento se propaga y detiene el servidor |
+| `collect(io.states)`/vector `expired` por tick en uring | Snapshot scratch reutilizable |
+| Todo excepción en una conexión mataba el engine uring | `_handle_event`/`_deliver_reply!` contienen, loguean y retiran solo esa conexión |
+| `validación de tests nativos` usaba `isfile` en vez del chequeo ABI | Tests gatean con `_LIB_AVAILABLE[]` |
+
+También se probó empíricamente guardar `res/flags` en `Engine`: **empeoró**
+(32 B por `wait_completion`/`poll_completion` vs 0 B con `Ref` locales
+stack-allocated), así que se revirtió y quedó registrado como decisión.
+
+### Pendiente / no completamente implementado
+
+1. **Wakeup uring para replies de workers (P1 performance)**: el loop despierta
+   por timeout de 5 ms; con I/O ocioso un reply/stream chunk asíncrono puede
+   esperar hasta ~5 ms. Requiere `eventfd` + `IORING_OP_POLL_ADD` en C (ABI bump)
+   y rearme en el loop.
+2. **Drain de rechazos en chunked/431/400**: solo se drena `Content-Length`
+   temprano; límites excedidos durante chunked cierran de inmediato (posible
+   RST en clientes que siguen subiendo).
+3. **JLL nativo (F1)**: bloqueado por Yggdrasil PR 16239; `build_tarballs.jl`
+   local listo.
+4. **Tipado de `RouteResult`/router y retiro de `invokelatest` (Z3/C4)**:
+   `handler::Any`, `params::Any`, `RequestContext` erase; requiere routing
+   compilado y contrato de world-age con tests de redefinición/hot-reload.
+5. **AOT/`--trim`**: no soportado ni medido; refactor trim-safe pendiente.
+6. **Parsers auxiliares**: `parse_content_type`/cookies son split simples
+   (no manejan `;`/comillas escapadas complejas); multipart es más estricto.
+7. **Engine error fatal**: si el loop muere por error fatal, las conexiones
+   aceptadas en ese engine no tienen hook de cleanup antes de `close_engine!`
+   (camino normal de drain sí cierra todo).
+8. **Límites/tiempos de escritura**: sin `write_timeout` ni `send_timeout` en
+   sockets; un cliente que no lee puede bloquear el loop portable.
+9. **`AccessLog`**: línea construida con varias escrituras bajo lock (atómica
+   entre AccessLog, no single-write); buffer de línea reutilizable pendiente.
+10. **Cobertura**: falta fuzz/property testing de parser/multipart y soak de
+    horas en CI; `@inferred` guards dispersos fuera de routing; tests nativos
+    corren solo en Linux (por diseño del backend).
+11. **Extras fuera de alcance 0.1.0**: TLS, HTTP/2, WebSockets, static files;
+    documentados como no implementados.
