@@ -86,7 +86,7 @@ end
 waits for in-flight writes (and blocks acquiring the socket lock), while
 `shutdown` makes the pending write fail so the event loop stays responsive."""
 @inline function _shutdown_socket!(sock::Sockets.TCPSocket)
-    fd = Sockets.fd(sock)
+    fd = Base._fd(sock)   # public Sockets.fd is missing on Julia 1.10
     @static if Sys.iswindows()
         ccall((:shutdown, "ws2_32"), Cint,
               (Base.Libc.WindowsRawSocket, Cint), fd, Cint(2))

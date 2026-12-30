@@ -1570,6 +1570,16 @@ end
                             _close(c)
                         end
 
+                        # Warm the huge-response route so JIT compilation cannot
+                        # consume the client's sleep window before the write starts.
+                        warm = TestClient(wp; timeout=5.0)
+                        try
+                            _send(warm, "GET /huge HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                            @test length(_recv(warm, 9_000_000)) > 8_000_000
+                        finally
+                            _close(warm)
+                        end
+
                         # A response blocked on a non-reading client is cut by
                         # write_timeout_ms; the server keeps serving others.
                         slow = TestClient(wp; timeout=2.0, rcvbuf=4096)
