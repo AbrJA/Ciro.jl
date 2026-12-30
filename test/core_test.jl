@@ -688,6 +688,39 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         @test !isopen(io.replies)
     end
 
+    @testset "uring enables TCP_NODELAY lazily for keep-alive" begin
+        if Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
+            router = Trie()
+            server = Server(; router)
+            engine = Ciro.Backend.Engine(Ptr{Cvoid}(0), 0)
+            io = Ciro.Core.UringIO(server, engine; reply_capacity=2)
+            conn = Ciro.Backend.create_connection()
+            fd = ccall(:socket, Cint, (Cint, Cint, Cint), 2, 1, 0)
+            @test fd >= 0
+            st = Ciro.HTTP.HTTPConn(conn)
+            entry = Ciro.Core.ConnEntry(Cint(fd), true, nothing, false)
+            io.entries[conn.ptr] = entry
+            val = Ref{Cint}(0)
+            len = Ref{UInt32}(4)
+            @test ccall(:getsockopt, Cint,
+                        (Cint, Cint, Cint, Ref{Cint}, Ref{UInt32}),
+                        fd, 6, 1, val, len) == 0
+            @test val[] == 0
+
+            Ciro.Core.io_keepalive!(io, st)
+            @test entry.nodelay
+            len[] = 4
+            @test ccall(:getsockopt, Cint,
+                        (Cint, Cint, Cint, Ref{Cint}, Ref{UInt32}),
+                        fd, 6, 1, val, len) == 0
+            @test val[] != 0
+            Ciro.Core.io_keepalive!(io, st)  # idempotent
+
+            ccall(:close, Cint, (Cint,), fd)
+            Ciro.Backend.free_connection!(conn)
+        end
+    end
+
     @testset "uring engine teardown finalizes active connections" begin
         if Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
             router = Trie()
@@ -700,7 +733,7 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
             @test fd >= 0
             st = Ciro.HTTP.HTTPConn(conn)
             io.states[conn.ptr] = st
-            io.entries[conn.ptr] = Ciro.Core.ConnEntry(Cint(fd), true, nothing)
+            io.entries[conn.ptr] = Ciro.Core.ConnEntry(Cint(fd), true, nothing, false)
             Threads.atomic_add!(server.runtime.conn_count, 1)
             io.accept_conn = Ciro.Backend.create_connection()
 

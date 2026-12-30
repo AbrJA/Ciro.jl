@@ -66,11 +66,6 @@ int get_conn_buffer_size() { return BUFFER_SIZE; }
 void set_conn_op_type(conn_t* conn, int t) { conn->type = (op_type)t; }
 void set_conn_fd(conn_t* conn, int fd) { conn->fd = fd; }
 
-static void set_tcp_nodelay(int fd) {
-    int flag = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
-}
-
 // Bind to `host` (IPv4 literal; NULL/""/"0.0.0.0" means INADDR_ANY).
 // Returns the listening fd, or -1 on failure.
 int setup_server_socket(const char* host, int port, int backlog) {
@@ -248,7 +243,6 @@ conn_t* wait_completion(struct engine_state* state, int* res, unsigned int* flag
 
 // Returns 0 on success, -1 if it could not be queued.
 int accept_and_queue_read(struct engine_state* state, conn_t* conn, int client_fd) {
-    set_tcp_nodelay(client_fd);   // must happen before first read
     conn->fd = client_fd;
     conn->type = READ;
 

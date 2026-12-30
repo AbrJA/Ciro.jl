@@ -70,28 +70,31 @@ configuración sobre las mismas rutas (rutas/payloads alineados con
 `benchmarks/khttp/src/main.rs`: `/`, `/user/42`, `POST /user`). Requiere `oha`,
 `curl`, `python3` (parseo JSON) y, si se usa, `taskset`. No es gate de CI.
 
-Comando de la línea base local (4 threads Julia, pinneo servidor 0-7 y cliente
-8-15):
+Comando de la línea base local (4 threads Julia, pinneo **disjunto a nivel de
+cores físicos**: servidor 0-3, cliente 4-7,12-15; en este i7-9800X los siblings
+SMT son `i` y `i+8`):
 
 ```sh
-DURATION=2s CONNECTIONS=64 SERVER_CPUSET=0-7 CLIENT_CPUSET=8-15 ./benchmarks/run_bench.sh
+DURATION=2s CONNECTIONS=64 SERVER_CPUSET=0-3 CLIENT_CPUSET=4-7,12-15 ./benchmarks/run_bench.sh
 ```
 
 | Servidor | Modo | GET / req/s | GET /user/42 req/s | POST /user req/s | p99 keep-alive (ms) |
 |---|---|---:|---:|---:|---:|
-| Ciro `:uring` | keep-alive | 434 993 | 393 366 | 383 244 | 0.23–0.33 |
-| Ciro `:uring` | close | 81 043 | 86 101 | 87 230 | 1.69–2.39 |
-| Ciro `:sockets` | keep-alive | 51 745 | 47 579 | 47 343 | 1.62–1.69 |
-| Ciro `:sockets` | close | 16 294 | 16 473 | 16 188 | 12.0–13.7 |
-| khttp (Rust) | keep-alive | 250 127 | 235 945 | 248 636 | 0.10–0.12 |
-| khttp (Rust) | close | 115 355 | 112 033 | 114 900 | 0.74–0.78 |
+| Ciro `:uring` | keep-alive | 501 701 | 468 852 | 490 278 | 0.20–0.23 |
+| Ciro `:uring` | close | 101 147 | 100 701 | 101 279 | 1.55–1.69 |
+| Ciro `:sockets` | keep-alive | 51 432 | 49 951 | 50 892 | 1.72–1.80 |
+| Ciro `:sockets` | close | 17 007 | 16 686 | 16 901 | 12.0–13.9 |
+| khttp (Rust) | keep-alive | 221 026 | 257 653 | 265 170 | 0.074–0.112 |
+| khttp (Rust) | close | 101 833 | 100 315 | 99 978 | 0.86–1.38 |
 
-Lectura local: con cliente externo se ve el headroom real que el cliente libuv
-de `e2e_bench.jl` tapaba: `:uring` (~0.39–0.43M req/s) supera ~8× a
-`:sockets` (un solo loop `@async`, ~48–52k) y ~1.6× a khttp en keep-alive; en
-`Connection: close` uring logra ~81–87k contra ~112–115k de khttp (el costo de
-accept/handshake manda) y sockets ~16k. Los números son de una máquina local;
-repetir el comando en el mismo host antes/después de cambios.
+Lectura local: `:uring` supera ~1.8–2.2× a khttp en keep-alive y ~8–9× a
+`:sockets`; en `Connection: close` `:uring` empata con khttp (~100–101k,
+p99 ~1.6 ms vs ~0.9–1.4 ms) y sockets queda ~16–17k. **Advertencia**: pinear
+servidor 0-7 y cliente 8-15 (como en una medición previa) solapa siblings SMT
+y además khttp detecta CPUs disponibles y crea más threads (11 con 4 CPUs, 17
+con 8), lo que producía un falso “khttp gana close ~112k vs ~85k”. Usar cpusets
+disjuntos y el mismo presupuesto de cores para comparar. `oha` en close-mode
+satura su propio cliente (~100–102k conn/s con 4 cores físicos); ver §6.
 
 ## 4. Resultados post-cambios (Fases 1–3 + auditoría)
 
@@ -144,7 +147,56 @@ queda pendiente sin `-EAGAIN` espurio, sin hilos `io-wq`, y completa con
 `res=8` al escribir el worker; el rearme es explícito por SQE.
 `timeout_ms=5` se mantiene para sweeps/deadlines.
 
-## 6. Cómo registrar cambios
+## 6. Perfil de `Connection: close` (2026-12-30)
+
+Objetivo: atribuir el costo por conexión de uring. No hay `perf` instalado en
+este host; se usó `oha` + `/proc/<pid>/stat` (user/sys) y ablaciones
+temporales con un generador Rust mínimo de connect/send/read-EOF
+(`benchmarks/close_loadgen.rs`, compilar con `rustc -O`), porque el cliente de
+`oha` satura a ~100–102k conn/s con 4 cores físicos y tapa diferencias del
+servidor. Pinneo: servidor CPUs 0-3, cliente 4-7,12-15; Julia `--threads=4`,
+`CIRO_WORKERS=1/2/4`.
+
+### Escalado close-mode (Rust loadgen, 256 threads, 3 s)
+
+| Engines | req/s | CPU servidor (cores) | µs CPU/conn (user+sys) |
+|---:|---:|---:|---:|
+| 1 | 59 416 | 0.67 | 11.21 |
+| 2 | 102 241 | 1.18 | 11.50 |
+| 4 | 143 555 | 2.05 | 14.26 |
+
+El cliente Rust sigue limitando en 4 engines (~145–150k); el servidor usa
+~2.1 de 4 cores. Escala 1→2 casi 1.7× y 2→4 ~1.4×.
+
+### Atribución (4 engines, close, mismos flags)
+
+| Variante | req/s (loadgen/oha) | µs CPU/conn | Lectura |
+|---|---:|---:|---|
+| Ciro baseline (nodelay por accept) | 142.7–150.0k | 14.4–15.1 | referencia |
+| Sin `TCP_NODELAY` | 145.6–149.7k | 13.8–14.3 | ~4–6% menos CPU servidor |
+| `TCP_NODELAY` perezoso (implementado) | 143.5–149.7k | 14.3–14.6 | mismo ahorro, conserva keep-alive |
+| Sin `conn_count` atómico | 147.4–149.1k | 14.5–14.8 | ≤1–2%, dentro del ruido |
+| Sin `_shrink_buffers!` en release | 140.8–142.6k | 14.8–15.1 | sin efecto |
+| Sin telemetría de conexión | 137.7–144.0k | 15.0–15.4 | sin efecto |
+| khttp (Rust, 4 cores) | 145.9–149.9k | 12.5–13.0 | paridad de throughput; ~1.5–2 µs menos CPU/conn |
+
+Conclusiones:
+- El “gap” khttp close era un artefacto de pinneo/SMT + distinto número de
+  threads; a igual presupuesto de cores el throughput es paridad (~100–102k
+  con oha, ~145–150k con el loadgen Rust).
+- ~75–80% del CPU del servidor es sistema/kernel (accept + TCP handshake/close +
+  io_uring); no es C2 ni pools/release. `conn_count` exacto se mantiene y
+  `_shrink_buffers!`/telemetría no justifican cambios.
+- `TCP_NODELAY` por accept costaba ~0.5–0.8 µs CPU/conexión. Se implementó
+  activación perezosa en el primer request keep-alive (`io_keepalive!`):
+  ahorra el `setsockopt` en conexiones `Connection: close`; en keep-alive
+  `oha` no muestra regresión (rps ~488k, p50 0.124 ms, p99 0.20 ms).
+- Overhead residual de Ciro sobre khttp: ~1.5–2 µs CPU/conn (≈1 µs user Julia
+  + sys extra), acotado; el siguiente paso de mayor retorno es medir el request
+  path sync/async (`_build_request`, `AsyncJob`, `invokelatest`), no más
+  micro-optimizaciones de accept/close.
+
+## 7. Cómo registrar cambios
 
 Toda optimización o cambio de hot path debe acompañarse de:
 

@@ -82,6 +82,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   and stream chunks no longer wait for the 5 ms completion-wait timeout when
   the loop is otherwise idle; `io_post!`/`_UringSink` centralize all outbound
   messages.
+- Lazy `TCP_NODELAY`: the uring adapter no longer issues `setsockopt` on every
+  accepted socket; it enables `TCP_NODELAY` on the first keep-alive request
+  (`io_keepalive!`), so `Connection: close` one-shots skip the syscall
+  (~4–6% less server CPU per connection) while keep-alive behavior is
+  unchanged.
+- Close-mode profiling artifacts: `CIRO_WORKERS` in `ciro_bench.jl`,
+  `benchmarks/close_loadgen.rs` (minimal Rust connect/read-EOF load generator)
+  and fair CPU-pinning results in `docs/BENCHMARKS.md` (the earlier khttp
+  close lead was a pinning/thread-count artifact; equal-core throughput is
+  parity).
 - Fatal engine cleanup: `run_eventloop_threaded!` accepts an optional 4-tuple
   factory `on_close(engine)` hook; the uring adapter stops wake syscalls, exits
   the ring first (cancelling pending SQEs), then finalizes active connections

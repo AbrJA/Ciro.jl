@@ -832,6 +832,7 @@ end
 function _complete_request(io::AbstractIO, st::HTTPConn)
     req = _build_request(st)
     st.close_after = wants_close(req)
+    st.close_after || io_keepalive!(io, st)
     st.stream_chunked = false
     st.stream_final = false
     st.stream_ack = nothing

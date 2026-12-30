@@ -15,6 +15,7 @@ mutable struct ConnEntry
     fd      :: Cint
     fd_open :: Bool
     pending :: Union{Nothing, PendingWrite}
+    nodelay :: Bool
 end
 
 # Async outbound messages (worker → event loop)
@@ -322,6 +323,21 @@ io_telemetry(io::UringIO) = io.server.telemetry
 io_route(io::UringIO, method::UInt8, path::AbstractString, captures) =
     route!(io.server.router, method, path, captures)
 
+const _TCP_NODELAY_ON = Ref{Cint}(1)
+
+"""Enable `TCP_NODELAY` on the first keep-alive request of a connection.
+`Connection: close` one-shots never pay the per-accept `setsockopt` syscall."""
+function io_keepalive!(io::UringIO, st::HTTPConn)
+    entry = get(io.entries, st.handle.ptr, nothing)
+    entry === nothing && return
+    entry.nodelay && return
+    entry.fd >= 0 || return
+    rc = ccall(:setsockopt, Cint, (Cint, Cint, Cint, Ref{Cint}, UInt32),
+               entry.fd, Cint(6), Cint(1), _TCP_NODELAY_ON, UInt32(4))
+    rc == 0 && (entry.nodelay = true)
+    return
+end
+
 """Async handlers run away from this thread; their responses and stream chunks
 are posted to `io.replies` and delivered from `_worker_tick!`/the wake handler
 (generation-checked, so messages for a recycled connection are dropped)."""
@@ -624,7 +640,7 @@ function _on_accept(io::UringIO, client_fd::Cint)
     http_reset!(st)
     st.deadline = time() + io.cfg.header_timeout_ms / 1000
     io.states[c.ptr] = st
-    io.entries[c.ptr] = ConnEntry(client_fd, true, nothing)
+    io.entries[c.ptr] = ConnEntry(client_fd, true, nothing, false)
 
     if accept_and_queue_read!(io.engine, c, client_fd) != 0
         http_finalize(io, st)

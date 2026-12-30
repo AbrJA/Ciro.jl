@@ -98,6 +98,9 @@ baselines and methodology live in `docs/BENCHMARKS.md`.
   `stop_executor!` drains queued jobs with `503` but does not wait for running
   handlers, and `stream_timeout_ms` only bounds streaming responses. Enforce
   timeouts inside handlers for external calls.
+- On Linux io_uring, `TCP_NODELAY` is enabled lazily on the first keep-alive
+  request (`io_keepalive!`); `Connection: close` one-shots avoid the per-accept
+  `setsockopt`.
 - Worker→loop notifications use a per-engine `eventfd(EFD_NONBLOCK|CLOEXEC)`
   with an armed `IORING_OP_READ` (8-byte wake), a `wake_pending` coalescing
   flag and explicit SQE rearm; `WAKE` has a dedicated completion sentinel (not

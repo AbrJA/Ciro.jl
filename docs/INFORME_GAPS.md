@@ -229,8 +229,17 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
   liberar `conn_t` pooled; test de fallo inducido y de teardown unitario.
 - **Benchmark externo**: `run_bench.sh` levanta/limpia Ciro `:uring`,
   Ciro `:sockets` y khttp en procesos separados y corre `oha` con pinneo
-  opcional; resultados locales: uring ~0.39–0.43M req/s keep-alive vs sockets
-  ~48–52k vs khttp ~236–250k (ver `docs/BENCHMARKS.md`).
+  opcional. Con cpusets disjuntos a nivel de core físico (servidor 0-3,
+  cliente 4-7,12-15), resultados locales: uring ~467–502k req/s keep-alive y
+  ~100–101k close; sockets ~50–51k keep-alive y ~17k close; khttp
+  ~221–265k keep-alive y ~100–102k close. El supuesto “khttp gana close” era
+  un artefacto de pinneo SMT/CPU counts (khttp crea más threads con más CPUs);
+  a igual presupuesto de cores hay paridad en close. Perfil: ~75–80% del CPU
+  en close es kernel/sys; C2 (`conn_count`), `_shrink_buffers!` y telemetría
+  no son cuellos medibles (≤1–2% o ruido); `TCP_NODELAY` por accept costaba
+  ~0.5–0.8 µs/conn y se volvió perezoso para keep-alive (ver
+  `docs/BENCHMARKS.md §6`). `oha` en close satura su propio cliente
+  (~100–102k); para escalado del servidor se usó `benchmarks/close_loadgen.rs`.
 - **Bug de deadline derivado**: al ejecutar handlers se limpia el deadline de
   fase (un handler sync lento en sockets con `header_timeout_ms` bajo ya no se
   retira a mitad de `sleep`).

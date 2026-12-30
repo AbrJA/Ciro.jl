@@ -35,6 +35,10 @@ Required methods:
   is read. The default returns `nothing` (limits stay server-wide) and dispatch
   routes normally; a backend that implements it passes the result back through
   the 4-argument `io_dispatch` so routing happens once.
+- `io_keepalive!(io, st)` — optional per-connection tuning invoked once the
+  request is known to keep the connection alive (not for `Connection: close`);
+  defaults to a no-op. Ciro's uring adapter uses it to enable `TCP_NODELAY`
+  lazily, avoiding a `setsockopt` on one-shot connections.
 
 Optional capabilities (multishot accept, provided buffers, batching) are
 reported through separate predicates, never required methods, so a plain
@@ -66,6 +70,8 @@ function io_isasync end
 function io_dispatch_async end
 function io_telemetry end
 function io_route end
+function io_keepalive! end
+@inline io_keepalive!(::AbstractIO, st) = nothing
 
 "Backends without deferred dispatch are synchronous."
 io_isasync(::AbstractIO)::Bool = false
