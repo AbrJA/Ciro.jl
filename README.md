@@ -40,12 +40,14 @@ Pkg.add(url="https://github.com/AbrJA/Ciro.jl")
 ```
 
 On Linux, `Ciro_jll` provides the native io_uring library automatically. To
-develop or test the C source in a checkout, build it locally (`lib/ciro.so`
-takes precedence over `Ciro_jll`):
+develop or test the C source in a checkout (or run an ASAN/UBSAN debug build),
+set the explicit `CIRO_LIB_PATH` override; it takes precedence over `Ciro_jll`
+and does not fall back silently if invalid:
 
 ```bash
 sudo apt install liburing-dev   # Ubuntu/Debian, only for local C builds
-cd lib && make
+make -C lib
+CIRO_LIB_PATH="$PWD/lib/ciro.so" julia --project=. your_app.jl
 ```
 
 On Windows and macOS, `backend=:auto` uses the Sockets backend and no native
@@ -83,8 +85,9 @@ start!(server)
   The Sockets backend uses one `@async` accept loop (ignores `nworkers`) and
   bounds ordinary response writes with `write_timeout_ms`.
 - The native library is ABI-checked at load time (`ciro_abi_version`) and
-  distributed on Linux via `Ciro_jll`; a local checkout build at `lib/ciro.so`
-  takes precedence during development.
+  distributed on Linux via `Ciro_jll`. `CIRO_LIB_PATH` explicitly overrides it
+  for local or debug builds; it is resolved once at load time and does not fall
+  back to `Ciro_jll` when invalid.
 - io_uring engines are pinned one per Julia thread, so `nworkers` must not
   exceed `Threads.nthreads()`; leave a thread free when using `AsyncExecutor`.
 - AOT/`--trim` is not supported or tested in 0.1.0 (a Julia 1.13 `juliac`

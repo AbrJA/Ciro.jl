@@ -20,9 +20,9 @@ The strict include order is documented in `src/Ciro.jl`
 (`Interface → Backend → Router → Runtime → HTTP → Core`). The HTTP layer talks
 to an adapter only through the `AbstractIO` interface, and both `UringIO` and
 `SocketsIO` run the same wire acceptance suite. `Backend` loads even when no
-native library is available; on Linux it prefers a checkout `lib/ciro.so` and
-otherwise uses `Ciro_jll.libciro`, and `:auto` falls back to `:sockets` when
-neither is available.
+native library is available; on Linux it resolves `CIRO_LIB_PATH` first,
+otherwise `Ciro_jll.libciro`, and elsewhere uses none (`:auto` falls back to
+`:sockets`).
 
 ## Module Structure
 
@@ -64,12 +64,16 @@ Ciro.jl
 
 ## Native ABI
 
-`Backend.__init__` loads a checkout `lib/ciro.so` if present, otherwise
-`Ciro_jll.libciro` on Linux, and only uses the library if `ciro_abi_version()`
-matches the Julia-side `_EXPECTED_ABI_VERSION`; otherwise `using Ciro` warns
-and `:auto` uses the portable sockets backend. `Ciro_jll` is versioned
-independently from Ciro.jl; its major tracks native ABI compatibility (first
-public ABI is 1, `Ciro_jll` v1.0.0). Changing C signatures or layout
+`Backend.__init__` resolves the native library once with strict precedence:
+`CIRO_LIB_PATH` (`:env`, no fallback when invalid), else `Ciro_jll.libciro` on
+Linux (`:jll`), else none (`:none`, Sockets). It opens the selected library with
+`Libdl.dlopen`, resolves all symbols once via `dlsym` into a cached function
+pointer table, and only publishes them if `ciro_abi_version()` matches the
+Julia-side `_EXPECTED_ABI_VERSION` (1); otherwise it closes the handle, warns on
+Linux and `:auto` uses Sockets. No artifact path is baked into precompile
+caches and the io_uring hot path performs no symbol lookup. `Ciro_jll` is
+versioned independently from Ciro.jl; its major tracks native ABI compatibility
+(first public ABI is 1, `Ciro_jll` v1.0.0). Changing C signatures or layout
 assumptions requires bumping the version in `lib/ciro.c` and
 `src/Backend/Backend.jl`. Buffers passed to `queue_write!` must stay alive
 until their write CQE (`GC.@preserve` plus pending-write ownership); never
@@ -78,8 +82,10 @@ release a pooled buffer before the final completion.
 ## Testing and measurement
 
 ```bash
-(cd lib && make)   # optional: test local C changes; Linux otherwise uses Ciro_jll
-JULIA_NUM_THREADS=4 julia --project=. -e 'using Pkg; Pkg.test()'
+make -C lib                         # optional: test local C changes
+CIRO_LIB_PATH="$PWD/lib/ciro.so" JULIA_NUM_THREADS=4 \
+  julia --project=. -e 'using Pkg; Pkg.test()'
+julia --project=. -e 'using Pkg; Pkg.test()'  # Linux uses Ciro_jll by default
 julia --project=. benchmarks/alloc_bench.jl   # strict allocation budgets
 julia --project=. benchmarks/e2e_bench.jl     # informational latency/throughput
 julia --project=. benchmarks/soak.jl --backend=uring --duration=60
@@ -98,9 +104,9 @@ mixed-traffic soak against both backends.
 - io_uring is Linux-only; `backend=:auto` falls back to Sockets elsewhere. The
   Sockets backend uses one `@async` accept loop (ignores `nworkers`) and bounds
   ordinary response writes with `write_timeout_ms`.
-- The Linux native library is distributed via `Ciro_jll` (v1.0.0+0, ABI 1); a
-  checkout `lib/ciro.so` takes precedence during development. Other platforms
-  use Sockets and do not load a native library.
+- The Linux native library is distributed via `Ciro_jll` (v1.0.0+0, ABI 1);
+  `CIRO_LIB_PATH` explicitly overrides it for local/debug builds. Other
+  platforms use Sockets and do not load a native library.
 - AOT/`--trim` is not supported or tested in 0.1.0; the package relies on
   normal Julia compilation/precompilation. A `juliac --trim=unsafe-warn` spike
   reports unresolved dynamic calls (`Endpoint` construction,

@@ -88,7 +88,7 @@ Esfuerzo: **S** <0.5d, **M** 0.5–2d, **L** >2d.
 
 | ID | Hallazgo | Evidencia | Prio | Esf |
 |---|---|---|---|---|
-| F1 | **Cerrado**: JLL publicado (`Ciro_jll` v1.0.0+0, General); `Backend` prefiere build local o `Ciro_jll.libciro` | `src/Backend/Backend.jl`, `Project.toml`, `lib/build_tarballs.jl` | P1 | M/L |
+| F1 | **Cerrado**: JLL publicado (`Ciro_jll` v1.0.0+0, General); `Backend` resuelve `CIRO_LIB_PATH` > `Ciro_jll.libciro` > `:none` en `__init__` | `src/Backend/Backend.jl`, `Project.toml`, `lib/build_tarballs.jl` | P1 | M/L |
 | F2 | Sin verificación de ABI/versión al iniciar; `lib/ciro.c` no expone símbolo de versión | `src/Backend/engine.jl:14`, `lib/ciro.c` | P1 | S/M |
 | F3 | Sin smoke test de carga/ABI con mensaje claro ante librería incompatible | `test/backend_test.jl:7` | P1 | S |
 
@@ -284,7 +284,9 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
 - **JLL y ABI pública (F1)**: Yggdrasil PR 16239 mergeado (receta con
   `tag = "libciro-v$(version)"` y pin `3185bfb`) y `Ciro_jll` v1.0.0+0
   registrado en General (UUID `8eff2080-dfa5-55ce-9f09-9d8d12b2a0cb`, sólo
-  artefactos Linux); `Ciro.jl` depende de `Ciro_jll = "1"`, `Backend` prefiere
-  `lib/ciro.so` local o cae a `Ciro_jll.libciro`, ABI pública renumerada a 1 en
-  `lib/ciro.c`/`Backend`, y CI tiene job `jll-linux` sin build local.
+  artefactos Linux); `Ciro.jl` depende de `Ciro_jll = "1"`, `Backend` resuelve
+  en `__init__` `CIRO_LIB_PATH` > `Ciro_jll.libciro` > `:none` (dlopen/dlsym
+  una vez, tabla de function pointers, sin path en precompile), ABI pública
+  renumerada a 1 en `lib/ciro.c`/`Backend`, y CI tiene job `jll-linux` sin build
+  local más jobs de build fuente con `CIRO_LIB_PATH`.
 - **Spike AOT/`--trim`**: documentado en pendiente 2; no habilitado en 0.1.0.

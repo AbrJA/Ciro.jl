@@ -136,8 +136,10 @@ Objetivo: colas acotadas explícitas, sin data races, menos contención global.
   replies por request (callbacks creados después de los workers), documentado
   en `architecture.md`/`CHANGELOG.md`.
 - [x] **3.5 (F1)** JLL nativo: receta Yggdrasil mergeada (PR 16239) y
-  `Ciro_jll` v1.0.0+0 registrado en General; `Backend` prefiere `lib/ciro.so`
-  local o `Ciro_jll.libciro`; CI job `jll-linux` sin build local.
+  `Ciro_jll` v1.0.0+0 registrado en General; `Backend` resuelve en `__init__`
+  `CIRO_LIB_PATH` > `Ciro_jll.libciro` > `:none` con `Libdl.dlopen`/`dlsym`
+  cacheados; CI job `jll-linux` sin build local y jobs fuente con
+  `CIRO_LIB_PATH`.
 - Salida: `G5`, `G1`, `G2`, `G4`; sin allocations nuevas en hot path.
 
 ## Fase 4 — Cierre: correctitud, soak y docs

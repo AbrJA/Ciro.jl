@@ -81,12 +81,24 @@ const LIB_AVAILABLE = Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
         @test isempty(pool.pool)
     end
 
+    @testset "Native library source precedence" begin
+        @test Ciro.Backend._native_candidate("/opt/libciro.so", true,
+                                             "/jll/libciro.so") ==
+              ("/opt/libciro.so", :env)
+        @test Ciro.Backend._native_candidate("", true, "/jll/libciro.so") ==
+              ("/jll/libciro.so", :jll)
+        @test Ciro.Backend._native_candidate("", false, "/jll/libciro.so") ==
+              ("", :none)
+        @test Ciro.Backend._native_candidate("", true, "") == ("", :none)
+    end
+
     @testset "Native ABI handshake" begin
         @test Ciro.Backend._EXPECTED_ABI_VERSION == 1
-        @test Ciro.Backend._LIB_SOURCE in (:local, :jll)
+        @test Ciro.Backend._LIB_SOURCE[] in (:env, :jll, :none)
         if LIB_AVAILABLE
             @test Ciro.Backend.abi_version() == 1
-            @test Int(ccall((:ciro_abi_version, Ciro.Backend._LIB), Cint, ())) == 1
+            @test Ciro.Backend._API.abi_version != C_NULL
+            @test Int(ccall(Ciro.Backend._API.abi_version, Cint, ())) == 1
             @test isempty(Ciro.Backend.native_library_error())
         else
             @test Ciro.Backend.abi_version() == 0

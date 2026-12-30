@@ -11,26 +11,26 @@ the package does not require the native library to be present.
 function buffer_size()::Int
     if _BUFFER_SIZE[] == 0
         _LIB_AVAILABLE[] || error(native_library_error())
-        _BUFFER_SIZE[] = Int(ccall((:get_conn_buffer_size, _LIB), Cint, ()))
+        _BUFFER_SIZE[] = Int(ccall(_API.get_conn_buffer_size, Cint, ()))
     end
     return _BUFFER_SIZE[]
 end
 
 """Create a new connection (heap-allocated conn_t)."""
 @inline function create_connection()::Connection
-    ptr = ccall((:create_connection, _LIB), Ptr{Cvoid}, ())
+    ptr = ccall(_API.create_connection, Ptr{Cvoid}, ())
     return Connection(ptr)
 end
 
 """Free a connection (returns conn_t to C heap)."""
 @inline function free_connection!(conn::Connection)
-    ccall((:free_connection, _LIB), Cvoid, (Ptr{Cvoid},), conn.ptr)
+    ccall(_API.free_connection, Cvoid, (Ptr{Cvoid},), conn.ptr)
     nothing
 end
 
 """Get pointer to the connection's internal buffer (`buffer_size()` bytes)."""
 @inline function conn_buffer(conn::Connection)::Ptr{UInt8}
-    ccall((:get_conn_buffer, _LIB), Ptr{UInt8}, (Ptr{Cvoid},), conn.ptr)
+    ccall(_API.get_conn_buffer, Ptr{UInt8}, (Ptr{Cvoid},), conn.ptr)
 end
 
 """Close a raw file descriptor."""

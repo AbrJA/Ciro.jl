@@ -12,7 +12,7 @@ Returns `nothing` if initialization fails.
 function init_engine(port::Integer; host::AbstractString="0.0.0.0",
                      backlog::Integer=8192, queue_depth::Integer=4096)::Union{Engine,Nothing}
     _LIB_AVAILABLE[] || error(native_library_error())
-    ptr = ccall((:init_engine, _LIB), Ptr{Cvoid}, (Cstring, Cint, Cint, Cint),
+    ptr = ccall(_API.init_engine, Ptr{Cvoid}, (Cstring, Cint, Cint, Cint),
                 host, Cint(port), Cint(backlog), Cint(queue_depth))
     ptr == C_NULL && return nothing
     return Engine(ptr, port)
@@ -25,7 +25,7 @@ Tear down the io_uring ring and close the server socket.
 """
 function close_engine!(engine::Engine)
     engine.ptr == C_NULL && return nothing
-    ccall((:cleanup_engine, _LIB), Cvoid, (Ptr{Cvoid},), engine.ptr)
+    ccall(_API.cleanup_engine, Cvoid, (Ptr{Cvoid},), engine.ptr)
     engine.ptr = C_NULL
     nothing
 end
@@ -37,7 +37,7 @@ end
 
 """Queue a multishot accept (kernel 5.19+). One SQE serves multiple accepts."""
 @inline function queue_multishot_accept!(engine::Engine, conn::Connection)::Cint
-    ccall((:queue_multishot_accept, _LIB), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), engine.ptr, conn.ptr)
+    ccall(_API.queue_multishot_accept, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), engine.ptr, conn.ptr)
 end
 
 """
@@ -51,7 +51,7 @@ it). Short writes re-queue with the same buffer; never release it before the
 final CQE.
 """
 @inline function queue_write!(engine::Engine, conn::Connection, data::Ptr{UInt8}, len::Integer)::Cint
-    ccall((:queue_write, _LIB), Cint,
+    ccall(_API.queue_write, Cint,
         (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{UInt8}, Cint),
         engine.ptr, conn.ptr, data, Cint(len))
 end
@@ -63,7 +63,7 @@ Queue a read on the engine's wake eventfd. Call `submit!` afterwards (except
 when rearming during event handling: the loop submits at the end of the batch).
 """
 @inline function queue_wakeup_read!(engine::Engine)::Cint
-    ccall((:queue_wakeup_read, _LIB), Cint, (Ptr{Cvoid},), engine.ptr)
+    ccall(_API.queue_wakeup_read, Cint, (Ptr{Cvoid},), engine.ptr)
 end
 
 """
@@ -73,14 +73,14 @@ Wake an engine blocked in `wait_completion` from any thread by writing the
 eventfd. Non-blocking; a saturated counter (already awake) counts as success.
 """
 @inline function wake_engine!(engine::Engine)::Cint
-    ccall((:wake_engine, _LIB), Cint, (Ptr{Cvoid},), engine.ptr)
+    ccall(_API.wake_engine, Cint, (Ptr{Cvoid},), engine.ptr)
 end
 
 # Submission & Completion
 
 """Submit all pending SQEs to the kernel. Returns number submitted."""
 @inline function submit!(engine::Engine)::Cint
-    ccall((:submit_pending, _LIB), Cint, (Ptr{Cvoid},), engine.ptr)
+    ccall(_API.submit_pending, Cint, (Ptr{Cvoid},), engine.ptr)
 end
 
 """
@@ -92,10 +92,10 @@ Returns `nothing` on timeout (no event ready).
 @inline function wait_completion(engine::Engine; timeout_ms::Integer=10)::Union{CompletionEvent, Nothing}
     res = Ref{Cint}(0)
     flags = Ref{Cuint}(0)
-    conn_ptr = ccall((:wait_completion, _LIB), Ptr{Cvoid},
+    conn_ptr = ccall(_API.wait_completion, Ptr{Cvoid},
         (Ptr{Cvoid}, Ref{Cint}, Ref{Cuint}, Cint), engine.ptr, res, flags, Cint(timeout_ms))
     conn_ptr == C_NULL && return nothing
-    op = ccall((:get_conn_op_type, _LIB), Cint, (Ptr{Cvoid},), conn_ptr)
+    op = ccall(_API.get_conn_op_type, Cint, (Ptr{Cvoid},), conn_ptr)
     return CompletionEvent(conn_ptr, res[], EventType(op), UInt32(flags[]))
 end
 
@@ -107,10 +107,10 @@ Non-blocking peek at the next completion. Returns `nothing` if none ready.
 @inline function poll_completion(engine::Engine)::Union{CompletionEvent, Nothing}
     res = Ref{Cint}(0)
     flags = Ref{Cuint}(0)
-    conn_ptr = ccall((:poll_completion, _LIB), Ptr{Cvoid},
+    conn_ptr = ccall(_API.poll_completion, Ptr{Cvoid},
         (Ptr{Cvoid}, Ref{Cint}, Ref{Cuint}), engine.ptr, res, flags)
     conn_ptr == C_NULL && return nothing
-    op = ccall((:get_conn_op_type, _LIB), Cint, (Ptr{Cvoid},), conn_ptr)
+    op = ccall(_API.get_conn_op_type, Cint, (Ptr{Cvoid},), conn_ptr)
     return CompletionEvent(conn_ptr, res[], EventType(op), UInt32(flags[]))
 end
 
@@ -120,7 +120,7 @@ end
 Combined: set fd on conn + queue read. One ccall instead of 3.
 """
 @inline function accept_and_queue_read!(engine::Engine, conn::Connection, client_fd::Cint)::Cint
-    ccall((:accept_and_queue_read, _LIB), Cint,
+    ccall(_API.accept_and_queue_read, Cint,
         (Ptr{Cvoid}, Ptr{Cvoid}, Cint), engine.ptr, conn.ptr, client_fd)
 end
 
@@ -130,5 +130,5 @@ end
 Queue read reusing same conn (keep-alive). One ccall.
 """
 @inline function queue_read_reuse!(engine::Engine, conn::Connection)::Cint
-    ccall((:queue_read_reuse, _LIB), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), engine.ptr, conn.ptr)
+    ccall(_API.queue_read_reuse, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), engine.ptr, conn.ptr)
 end

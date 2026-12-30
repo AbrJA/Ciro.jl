@@ -12,6 +12,9 @@ jobs:
       # The io_uring event loop blocks its thread in ccall; wire tests need a
       # second thread for the test driver.
       JULIA_NUM_THREADS: 4
+      # Linux source-build jobs test the checkout library via explicit override;
+      # non-Linux leaves this empty and falls back to Sockets.
+      CIRO_LIB_PATH: ${{ runner.os == 'Linux' && format('{0}/lib/ciro.so', github.workspace) || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +44,11 @@ jobs:
       - name: Verify native backend is active (Linux)
         if: runner.os == 'Linux'
         run: |
-          julia --project=. -e 'using Ciro; Ciro.Backend._LIB_SOURCE === :local || error("expected checkout lib/ciro.so"); Ciro.io_uring_available() || error("io_uring backend unavailable; lib/ciro.so was not built")'
+          julia --project=. -e 'using Ciro; Ciro.Backend._LIB_SOURCE[] === :env || error("expected CIRO_LIB_PATH override"); Ciro.io_uring_available() || error("io_uring backend unavailable; lib/ciro.so was not built")'
+      - name: Verify Sockets fallback (non-Linux)
+        if: runner.os != 'Linux'
+        run: |
+          julia --project=. -e 'using Ciro; Ciro.Backend._LIB_SOURCE[] === :none || error("expected :none on non-Linux"); !Ciro.io_uring_available() || error("io_uring should be unavailable on non-Linux")'
       - uses: julia-actions/julia-runtest@v1
       - name: Allocation budgets (strict)
         if: runner.os == 'Linux'
@@ -72,7 +79,7 @@ jobs:
       - uses: julia-actions/julia-buildpkg@v1
       - name: Verify Ciro_jll backend (no local library built)
         run: |
-          julia --project=. -e 'using Ciro; Ciro.Backend._LIB_SOURCE === :jll || error("expected Ciro_jll artifact, got $(Ciro.Backend._LIB_SOURCE)"); Ciro.io_uring_available() || error("io_uring backend unavailable via Ciro_jll"); Ciro.Backend.abi_version() == 1 || error("unexpected native ABI")'
+          julia --project=. -e 'using Ciro; Ciro.Backend._LIB_SOURCE[] === :jll || error("expected Ciro_jll artifact, got $(Ciro.Backend._LIB_SOURCE[])"); Ciro.io_uring_available() || error("io_uring backend unavailable via Ciro_jll"); Ciro.Backend.abi_version() == 1 || error("unexpected native ABI")'
       - name: Native backend tests via Ciro_jll
         run: julia --project=. test/backend_test.jl
       - name: Wire smoke via Ciro_jll
@@ -95,6 +102,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       JULIA_NUM_THREADS: 1
+      CIRO_LIB_PATH: ${{ github.workspace }}/lib/ciro.so
     strategy:
       fail-fast: false
       matrix:
@@ -117,6 +125,8 @@ jobs:
     name: End-to-end benchmark (informational)
     runs-on: ubuntu-latest
     continue-on-error: true
+    env:
+      CIRO_LIB_PATH: ${{ github.workspace }}/lib/ciro.so
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v2

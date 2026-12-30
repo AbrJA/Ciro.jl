@@ -82,4 +82,25 @@ const _PIPE_GET_PARAM = Vector{UInt8}(
 check("pipeline static", 512, () -> _pipeline_once(_PIPE_GET_FIXED, router))
 check("pipeline param", 512, () -> _pipeline_once(_PIPE_GET_PARAM, router))
 
+# Native io_uring hot path: function pointers are resolved once in __init__,
+# so per-call completion polling/submission stays allocation-free.
+if Sys.islinux() && Ciro.io_uring_available()
+    be = Ciro.Backend
+    engine = be.init_engine(0)
+    if engine !== nothing
+        try
+            be.wait_completion(engine; timeout_ms=0)
+            be.poll_completion(engine)
+            be.submit!(engine)
+            check("uring wait_completion", 0,
+                  () -> be.wait_completion(engine; timeout_ms=0))
+            check("uring poll_completion", 0,
+                  () -> be.poll_completion(engine))
+            check("uring submit!", 0, () -> be.submit!(engine))
+        finally
+            be.close_engine!(engine)
+        end
+    end
+end
+
 exit(failed[] ? 1 : 0)

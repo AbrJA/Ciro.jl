@@ -12,10 +12,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   `Backend.__init__`; a missing/mismatched library disables `:uring` with a
   clear warning and `:auto` falls back to `:sockets`.
 - Native io_uring distribution via `Ciro_jll` v1.0.0+0 (Linux, first public ABI
-  version 1). `Backend` prefers a locally built `lib/ciro.so` checkout library
-  and otherwise loads `Ciro_jll.libciro`; `Ciro.jl` requires
-  `[compat] Ciro_jll = "1"`. Linux CI gains a `Ciro_jll` job that runs without
-  building the local library.
+  version 1). `Backend.__init__` resolves `CIRO_LIB_PATH` (explicit override,
+  no silent fallback), else `Ciro_jll.libciro` on Linux, else none (`:none`,
+  Sockets); it dlopens and resolves all native symbols once into a cached
+  function-pointer table, ABI-checks version 1, and closes the handle on
+  failure. No path is frozen at precompile time and the hot path has no symbol
+  lookup. `Ciro.jl` requires `[compat] Ciro_jll = "1"`; Linux CI covers both a
+  `jll-linux` job without local build and source-build jobs with
+  `CIRO_LIB_PATH`.
 - Versioned gap report, execution plan and benchmark baselines
   (`docs/INFORME_GAPS.md`, `docs/PLAN_GAPS.md`, `docs/BENCHMARKS.md`,
   `benchmarks/`); `.gitignore` now tracks the harness while keeping build and

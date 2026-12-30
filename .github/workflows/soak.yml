@@ -37,6 +37,7 @@ jobs:
     env:
       SOAK_DURATION: ${{ github.event.inputs.duration || '300' }}
       JULIA_NUM_THREADS: 4
+      CIRO_LIB_PATH: ${{ github.workspace }}/lib/ciro.so
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v2
