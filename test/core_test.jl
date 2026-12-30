@@ -518,8 +518,11 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         @test_throws ArgumentError start!(server; queue_depth=0)
         @test_throws ArgumentError Server(; router, max_headers=0)
         @test_throws ArgumentError Server(; router, stream_timeout_ms=-1)
+        @test_throws ArgumentError Server(; router, write_timeout_ms=-1)
         @test Server(; router, max_headers=128).config.max_headers == 128
         @test Server(; router, stream_timeout_ms=500).config.stream_timeout_ms == 500
+        @test Server(; router, write_timeout_ms=0).config.write_timeout_ms == 0
+        @test Server(; router).config.write_timeout_ms == 30_000
         @test length(Ciro.HTTP.HTTPConn(nothing; max_headers=128).hbuf.raw) == 128
         server.runtime.running[] = true
         @test_throws ArgumentError start!(server)

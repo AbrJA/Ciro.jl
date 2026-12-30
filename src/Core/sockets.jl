@@ -29,7 +29,7 @@ function SocketsIO(server::S, listener::Sockets.TCPServer) where {S <: Server}
     cfg = HTTPConfig(server.config.max_header_bytes, server.config.max_body_size,
                      server.config.header_timeout_ms, server.config.body_timeout_ms,
                      server.config.idle_timeout_ms, server.config.max_headers,
-                     server.config.stream_timeout_ms)
+                     server.config.stream_timeout_ms, server.config.write_timeout_ms)
     return SocketsIO{S}(server, listener, cfg,
                         Dict{UInt64, HTTPConn{Sockets.TCPSocket}}(),
                         Dict{UInt64, SocketsEntry}(),
@@ -63,16 +63,37 @@ end
 function io_write(io::SocketsIO, st::HTTPConn, buf::Vector{UInt8}, len::Int)::Int
     entry = get(io.entries, objectid(st.handle), nothing)
     entry === nothing && return -1
+    # Mark the write in flight before yielding inside libuv so sweep/drain
+    # retire cleanly (shutdown/close the socket to abort) instead of
+    # finalizing early.
+    st.inflight = :write
     try
         written = write(entry.sock, view(buf, 1:len))
-        written == len || return -1
+        if written != len
+            st.inflight = :none
+            return -1
+        end
         flush(entry.sock)
     catch
+        st.inflight = :none
         return -1
     end
     entry.wrote = len
-    st.inflight = :write
     return 0
+end
+
+"""Shut down the OS socket under a wedged libuv write: `close(::TCPSocket)`
+waits for in-flight writes (and blocks acquiring the socket lock), while
+`shutdown` makes the pending write fail so the event loop stays responsive."""
+@inline function _shutdown_socket!(sock::Sockets.TCPSocket)
+    fd = Sockets.fd(sock)
+    @static if Sys.iswindows()
+        ccall((:shutdown, "ws2_32"), Cint,
+              (Base.Libc.WindowsRawSocket, Cint), fd, Cint(2))
+    else
+        ccall(:shutdown, Cint, (Cint, Cint), Cint(reinterpret(Cint, fd)), Cint(2))
+    end
+    return nothing
 end
 
 # The write already happened synchronously; completion is a no-op.
@@ -84,7 +105,18 @@ io_close(io::SocketsIO, st::HTTPConn)    = (_sockets_close(io, st); nothing)
 function _sockets_close(io::SocketsIO, st::HTTPConn)
     entry = get(io.entries, objectid(st.handle), nothing)
     entry === nothing && return
-    isopen(entry.sock) && close(entry.sock)
+    if isopen(entry.sock)
+        if st.inflight == :write
+            try
+                _shutdown_socket!(entry.sock)
+            catch
+            end
+        end
+        try
+            close(entry.sock)
+        catch
+        end
+    end
     # Close the channel first so late workers fail their put! instead of
     # enqueueing into a channel nobody will drain; then fail any stream acks
     # already buffered so blocked workers wake up.

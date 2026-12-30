@@ -202,7 +202,7 @@ function UringIO(server::S, engine::Engine; reply_capacity::Int=64) where {S <: 
     cfg = HTTPConfig(server.config.max_header_bytes, server.config.max_body_size,
                      server.config.header_timeout_ms, server.config.body_timeout_ms,
                      server.config.idle_timeout_ms, server.config.max_headers,
-                     server.config.stream_timeout_ms)
+                     server.config.stream_timeout_ms, server.config.write_timeout_ms)
     return UringIO{S}(server, engine, ConnectionPool(), BufferPool(), cfg,
                       Dict{Ptr{Cvoid}, HTTPConn{Connection}}(),
                       Dict{Ptr{Cvoid}, ConnEntry}(),

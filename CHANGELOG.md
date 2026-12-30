@@ -82,6 +82,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   and stream chunks no longer wait for the 5 ms completion-wait timeout when
   the loop is otherwise idle; `io_post!`/`_UringSink` centralize all outbound
   messages.
+- `write_timeout_ms` (default `30_000`, `0` disables): ordinary response
+  writes now get a write-phase deadline on both backends (fixing the stale
+  header/body deadline during `:writing`); the Sockets adapter marks the write
+  in flight before yielding and aborts a wedged write via socket `shutdown`
+  on timeout. Streaming/SSE remains governed only by `stream_timeout_ms`.
 
 ### Known limitations
 

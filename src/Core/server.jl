@@ -19,6 +19,7 @@ struct ServerConfig
     body_timeout_ms   :: Int
     idle_timeout_ms   :: Int
     stream_timeout_ms :: Int
+    write_timeout_ms  :: Int
     max_connections   :: Int
     shutdown_timeout  :: Float64
 end
@@ -35,6 +36,7 @@ function ServerConfig(;
     body_timeout_ms::Int        = 30_000,
     idle_timeout_ms::Int        = 60_000,
     stream_timeout_ms::Int      = 0,
+    write_timeout_ms::Int       = 30_000,
     max_connections::Int        = 1024,
     shutdown_timeout::Float64   = 5.0,
 )
@@ -51,11 +53,12 @@ function ServerConfig(;
     body_timeout_ms > 0 || throw(ArgumentError("body_timeout_ms must be positive, got $body_timeout_ms"))
     idle_timeout_ms > 0 || throw(ArgumentError("idle_timeout_ms must be positive, got $idle_timeout_ms"))
     stream_timeout_ms >= 0 || throw(ArgumentError("stream_timeout_ms must be >= 0, got $stream_timeout_ms"))
+    write_timeout_ms >= 0 || throw(ArgumentError("write_timeout_ms must be >= 0, got $write_timeout_ms"))
     max_connections > 0 || throw(ArgumentError("max_connections must be positive, got $max_connections"))
     shutdown_timeout >= 0 || throw(ArgumentError("shutdown_timeout must be >= 0, got $shutdown_timeout"))
     return ServerConfig(backend, host_str, port, backlog, max_body_size, max_header_bytes,
                         max_headers, header_timeout_ms, body_timeout_ms, idle_timeout_ms,
-                        stream_timeout_ms, max_connections, shutdown_timeout)
+                        stream_timeout_ms, write_timeout_ms, max_connections, shutdown_timeout)
 end
 
 """Log without letting a buggy custom logger take down serving/shutdown."""
@@ -133,6 +136,7 @@ function Server(;
     body_timeout_ms::Int        = 30_000,
     idle_timeout_ms::Int        = 60_000,
     stream_timeout_ms::Int      = 0,
+    write_timeout_ms::Int       = 30_000,
     max_connections::Int        = 1024,
     shutdown_timeout::Float64   = 5.0,
     on_start                    = nothing,
@@ -144,7 +148,7 @@ function Server(;
         throw(ArgumentError("on_stop must be a function or nothing"))
     config = ServerConfig(; backend, host, port, backlog, max_body_size, max_header_bytes,
                           max_headers, header_timeout_ms, body_timeout_ms, idle_timeout_ms,
-                          stream_timeout_ms, max_connections, shutdown_timeout)
+                          stream_timeout_ms, write_timeout_ms, max_connections, shutdown_timeout)
     return Server(router, logger, catcher, executor, telemetry, config, ServerRuntime(),
                   on_start, on_stop)
 end

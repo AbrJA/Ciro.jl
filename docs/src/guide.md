@@ -25,10 +25,16 @@ server = Server(;
     body_timeout_ms   = 30_000,
     idle_timeout_ms   = 60_000,
     stream_timeout_ms = 0,            # max stream duration; 0 disables
+    write_timeout_ms  = 30_000,       # normal response write deadline; 0 disables
     max_connections   = 1024,
     shutdown_timeout  = 5.0,          # seconds
 )
 ```
+
+`write_timeout_ms` bounds ordinary (non-streaming) response writes on both
+backends: a client that stops reading is disconnected once a response write
+cannot complete in time. Streaming/SSE responses are governed only by
+`stream_timeout_ms` (0 = disabled) in 0.1.0.
 
 ### Per-route limits
 

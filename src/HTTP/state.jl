@@ -55,9 +55,16 @@ function _pump(io::AbstractIO, st::HTTPConn)
     return
 end
 
+@inline function _write_deadline(io::AbstractIO)::Float64
+    t = io_config(io).write_timeout_ms
+    return t > 0 ? time() + t / 1000 : 0.0
+end
+
 function _set_deadline!(io::AbstractIO, st::HTTPConn)
     cfg = io_config(io)
-    if st.phase == :body
+    if st.phase == :writing
+        st.deadline = _write_deadline(io)
+    elseif st.phase == :body
         st.deadline = time() + _effective_body_timeout(io, st) / 1000
     elseif st.rlen == 0
         st.deadline = time() + cfg.idle_timeout_ms / 1000
@@ -901,6 +908,7 @@ end
 
 function _queue_response(io::AbstractIO, st::HTTPConn, response::Response)
     st.close_after |= _headers_request_close(response.headers)
+    st.deadline = _write_deadline(io)
     out_buf = io_acquire_buffer(io, st)
     status = response.status
     nbytes = try

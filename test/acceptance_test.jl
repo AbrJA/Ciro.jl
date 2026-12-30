@@ -50,13 +50,18 @@ mutable struct TestClient
     fd::Cint
 end
 
-function TestClient(port::Integer; timeout::Float64=2.0)
+function TestClient(port::Integer; timeout::Float64=2.0, rcvbuf::Int=0)
     fd = ccall(:socket, Cint, (Cint, Cint, Cint), _AF_INET, _SOCK_STREAM, 0)
     fd < 0 && error("socket() failed")
     tv = _TimeVal(Clong(floor(Int, timeout)), Clong(round(Int, (timeout - floor(timeout)) * 1e6)))
     for opt in (_SO_RCVTIMEO, _SO_SNDTIMEO)
         ccall(:setsockopt, Cint, (Cint, Cint, Cint, Ref{_TimeVal}, UInt32),
               fd, _SOL_SOCKET, opt, tv, UInt32(sizeof(_TimeVal)))
+    end
+    if rcvbuf > 0
+        sz = Ref{Cint}(Cint(rcvbuf))
+        ccall(:setsockopt, Cint, (Cint, Cint, Cint, Ref{Cint}, UInt32),
+              fd, _SOL_SOCKET, Cint(8), sz, UInt32(sizeof(Cint)))   # SO_RCVBUF
     end
     addr = _SockAddrIn(UInt16(_AF_INET),   # sin_family is host byte order
                        ccall(:htons, UInt16, (UInt16,), UInt16(port)),
@@ -302,6 +307,12 @@ end)
 get!(router, "/stream-cl", _ -> stream(; headers=["Content-Length" => "5"]) do w
     write(w, "hello")
 end)
+get!(router, "/stream-slow", _ -> stream() do w
+    write(w, "one\n")
+    sleep(0.15)
+    write(w, "two\n")
+end)
+get!(router, "/huge", _ -> text(repeat("x", 8_000_000)))
 get!(router, "/forever", _ -> stream() do w
     while true
         write(w, "tick")
@@ -1520,6 +1531,47 @@ end
                     @test resp !== nothing && startswith(resp, "HTTP/1.1 200")
                 finally
                     _kill_server(cap)
+                end
+            end
+
+            @testset "write_timeout_ms (both backends)" begin
+                for backend in (:uring, :sockets)
+                    wp = port + (backend === :uring ? 14 : 15)
+                    ws = _start_server(wp; threads=4,
+                        extra=", write_timeout_ms=100, executor=AsyncExecutor(worker_threads=2, max_pending=8), backend=:$backend")
+                    try
+                        _wait_ready(wp)
+
+                        # Streaming is governed by stream_timeout_ms, not
+                        # write_timeout_ms: a slow stream still completes.
+                        c = TestClient(wp; timeout=5.0)
+                        try
+                            _send(c, "GET /stream-slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                            hs = String(copy(_recv_until_headers(c)))
+                            @test startswith(hs, "HTTP/1.1 200")
+                            @test _read_chunked_body(c) == "one\ntwo\n"
+                        finally
+                            _close(c)
+                        end
+
+                        # A response blocked on a non-reading client is cut by
+                        # write_timeout_ms; the server keeps serving others.
+                        slow = TestClient(wp; timeout=2.0, rcvbuf=4096)
+                        try
+                            _send(slow, "GET /huge HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                            sleep(0.6)
+                            got = _recv(slow, 9_000_000)
+                            @test length(got) < 8_000_000
+                            resp = roundtrip(wp,
+                                "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+                                timeout=5.0)
+                            @test resp !== nothing && startswith(resp, "HTTP/1.1 200")
+                        finally
+                            _close(slow)
+                        end
+                    finally
+                        _kill_server(ws)
+                    end
                 end
             end
 

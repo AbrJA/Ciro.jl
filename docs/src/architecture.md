@@ -103,4 +103,8 @@ baselines and methodology live in `docs/BENCHMARKS.md`.
 - Early `413` drains a declared `Content-Length` body before closing;
   chunked-body limit errors close immediately.
 - The portable Sockets adapter uses `Base.wait_readnb`/`readbytes!` for its
-  reusable read path and performs blocking writes without a send timeout.
+  reusable read path. It is a single event loop, so a write blocked on a slow
+  reader still occupies the loop until `write_timeout_ms` (default 30 s, 0
+  disables) shuts the socket down.
+- `write_timeout_ms` applies to ordinary response writes on both backends;
+  streaming/SSE responses use only `stream_timeout_ms` (0 disables) in 0.1.0.
