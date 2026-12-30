@@ -236,7 +236,18 @@ Ablaciones y costos (2/3 engines):
 - En async el costo residual dominante es el handoff worker↔loop (`Channel`,
   wake eventfd, scheduler/GC), no `AsyncJob`/`invokelatest` puntuales.
 
-## 8. Cómo registrar cambios
+## 8. Referencia the-benchmarker/web-frameworks v2
+
+`benchmarks/web_frameworks/` contiene la app de referencia v2 de seis rutas
+(`/`, `/user/{id}`, `POST /user`, `/serialization`, `/deserialization`,
+`/upload`) con validación estricta, JSON vía `CiroJSONExt`, multipart en
+memoria y SHA-256; el mismo directorio incluye `config.yaml`, `deps.jl` y
+`Project.toml` listos para copiar a `julia/ciro/` en the-benchmarker tras el
+registro (antes del registro, `Pkg.develop(path=pwd())` según su README). El
+contrato completo se verifica con `test/scenario_test.jl` sobre `:sockets` y
+`:uring`.
+
+## 9. Cómo registrar cambios
 
 Toda optimización o cambio de hot path debe acompañarse de:
 

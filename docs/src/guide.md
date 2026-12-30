@@ -114,10 +114,12 @@ headers(text("Hello"))             # owned Vector{Pair{String,String}}
 
 `percent_decode(s; plus=false)` decodes `%HH` escapes;
 `parse_content_type(value)` returns `(media_type, params)` with quoted values
-unquoted. `parse_multipart` validates the boundary, preserves part order and
-duplicate names, keeps binary part bodies exact, maps `filename=""` to
-`nothing`, and rejects malformed framing with `ArgumentError`. `query_params`
-returns a `Dict` (last duplicate wins) built from `query_pairs`.
+unquoted and semicolons inside quotes preserved. `parse_multipart` validates
+the boundary, preserves part order and duplicate names, keeps binary part
+bodies exact, maps `filename=""` to `nothing`, and rejects malformed framing
+with `ArgumentError`. `query_params` returns a `Dict` (last duplicate wins)
+built from `query_pairs`. `with_cookie` validates names, values, and attributes
+against RFC 6265, and `cookies` unquotes DQUOTE-wrapped values.
 
 ### JSON
 
@@ -135,6 +137,39 @@ post!(router, "/echo", ctx -> json(json_body(ctx)))
 
 Without JSON.jl, use `json("""{"ok":true}""")` directly or pass an encoder:
 `json(value, JSON.json)`.
+
+### Strict validation and media types
+
+Validation-heavy endpoints should check the media type before parsing the body
+and return `415` for unsupported types and `400` for malformed input:
+
+```julia
+using Ciro, JSON
+
+function is_json_media(media)
+    (media == "application/json" || media == "text/x-json" ||
+     media == "application/jsonrequest") && return true
+    return endswith(media, "+json")
+end
+
+post!(router, "/deserialization", ctx -> begin
+    media, _ = parse_content_type(content_type(ctx))
+    is_json_media(media) || return fail(415, "Unsupported Media Type")
+    isempty(query_pairs(ctx)) || return fail(400, "Bad Request")
+    doc = try
+        json_body(ctx)
+    catch
+        return fail(400, "Bad Request")
+    end
+    return json(doc)
+end)
+```
+
+Path parameters are raw path segments: call `percent_decode(param(ctx, :id))`
+before validating them. `parse_multipart(ctx)` validates the boundary and maps
+`filename=""` to `nothing`; select uploaded file parts explicitly. A complete
+the-benchmarker/web-frameworks v2 reference app lives in
+`benchmarks/web_frameworks/`.
 
 ### Zero-copy views and retention
 

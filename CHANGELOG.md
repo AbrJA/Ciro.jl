@@ -20,10 +20,17 @@ adheres to [Semantic Versioning](https://semver.org/).
   lookup. `Ciro.jl` requires `[compat] Ciro_jll = "1"`; Linux CI covers both a
   `jll-linux` job without local build and source-build jobs with
   `CIRO_LIB_PATH`.
-- Versioned gap report, execution plan and benchmark baselines
-  (`docs/INFORME_GAPS.md`, `docs/PLAN_GAPS.md`, `docs/BENCHMARKS.md`,
-  `benchmarks/`); `.gitignore` now tracks the harness while keeping build and
-  scratch artifacts out.
+- Versioned design standard and benchmark baselines (`docs/DESIGN_LESSONS.md`,
+  `docs/BENCHMARKS.md`, `benchmarks/`); internal gap/plan notes stay local and
+  ignored. `.gitignore` tracks the harness while keeping build and scratch
+  artifacts out.
+- the-benchmarker/web-frameworks v2 reference app in
+  `benchmarks/web_frameworks/` (`server.jl`, `Project.toml`, `deps.jl`,
+  `config.yaml`, `README.md`) and the `test/scenario_test.jl` contract suite
+  covering all six routes on both `:sockets` and `:uring`; `SHA` is a test
+  extra.
+- `parse_content_type` splits parameters outside quoted strings and unescapes
+  quoted values using shared `_split_quoted`/`_unquote_header_value` helpers.
 - `benchmarks/e2e_bench.jl`: self-contained keep-alive benchmark reporting
   throughput, p50/p95/p99 and errors (informational, not a CI gate).
 - Strict end-to-end allocation budgets in `benchmarks/alloc_bench.jl`
@@ -62,6 +69,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 - `ServerRuntime` pads `running` and `conn_count` onto separate cache lines;
   the global connection admission counter stays global to preserve the exact
   server-wide `max_connections` cap.
+- `json_body`, `parse_multipart(req/ctx)`, and `parse_urlencoded(ctx)` parse
+  the request body view directly without an intermediate `raw_body` copy.
+- `with_cookie` validates cookie names, values, and attributes (RFC 6265) and
+  `cookies` unquotes DQUOTE-wrapped values.
 - `docs/DESIGN_LESSONS.md` resynced with the current API and gates;
   `docs/PROBLEMAS_PENDIENTES.md` and `docs/INFRA_BLOCKED_FEATURES.md` marked
   historical; README and architecture docs document threading, ABI, benchmark
@@ -69,6 +80,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Streaming heads enforce the 205 zero-length rule like regular responses
+  (`Content-Length: 0`, non-zero `Content-Length` rejected), and an unused
+  local in async job execution was removed.
+- Wire tests lock rejection of request field-value CTLs other than HTAB and
+  chunked trailer handling (pipelined request after a trailer, incomplete
+  trailer section).
 - Data race in the cached HTTP `Date` header: publication now uses atomic
   acquire/release fields instead of an unsynchronised `Ref{String}`.
 - Buffers passed to `queue_write!` are explicitly kept alive with
