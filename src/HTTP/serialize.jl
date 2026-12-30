@@ -169,11 +169,21 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
     forbid_cl = _status_forbids_content_length(code)
 
     headers_len = 0
+    has_cl = false
     for (k, v) in headers
+        if hdr_key_eq_ci(k, "content-length")
+            has_cl = true
+            if code == 205
+                _parse_content_length_value(v) == 0 ||
+                    throw(ArgumentError("205 responses cannot carry a non-zero Content-Length"))
+            end
+        end
         close && hdr_key_eq_ci(k, "connection") && continue
         forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         headers_len += sizeof(k) + 2 + sizeof(v) + 2
     end
+    add_zero_cl = code == 205 && !has_cl
+    add_zero_cl && (headers_len += sizeof("Content-Length: 0\r\n"))
 
     has_date = false
     for (k, _) in headers
@@ -207,6 +217,9 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
         cursor = _write_lit!(buf, cursor, "\r\n")
     end
 
+    if add_zero_cl
+        cursor = _write_lit!(buf, cursor, "Content-Length: 0\r\n")
+    end
     if chunked
         cursor = _write_lit!(buf, cursor, "Transfer-Encoding: chunked\r\n")
     end

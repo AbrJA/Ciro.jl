@@ -476,6 +476,17 @@ end
                 @test startswith(roundtrip(port, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
                                  "HTTP/1.1 501")
 
+                # Request field values reject CTLs other than HTAB (RFC 9110 §5.5).
+                for bad in ("\x00", "\x01", "\x7f")
+                    @test startswith(roundtrip(port,
+                        "GET /hello HTTP/1.1\r\nHost: x\r\nX-Bad: a" * bad *
+                        "b\r\nConnection: close\r\n\r\n"),
+                        "HTTP/1.1 400")
+                end
+                @test startswith(roundtrip(port,
+                    "GET /hello HTTP/1.1\r\nHost: x\r\nX-Ok: a\tb\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 200")
+
                 # Transfer-Encoding validation (RFC 9112 §6.1/§6.3)
                 @test startswith(roundtrip(port,
                     "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"),
@@ -715,6 +726,35 @@ end
                     r2 = read_response(c)
                     @test startswith(r1, "HTTP/1.1 200") && endswith(r1, "hi")
                     @test startswith(r2, "HTTP/1.1 200") && occursin("hello", r2)
+                finally
+                    _close(c)
+                end
+
+                # Trailers are consumed before the next pipelined request.
+                c = TestClient(port)
+                try
+                    _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" *
+                             "2\r\nhi\r\n0\r\nX-Trailer: v\r\n\r\n" *
+                             "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    r1 = read_response(c)
+                    r2 = read_response(c)
+                    @test startswith(r1, "HTTP/1.1 200") && endswith(r1, "hi")
+                    @test startswith(r2, "HTTP/1.1 200") && occursin("hello", r2)
+                finally
+                    _close(c)
+                end
+
+                # An incomplete trailer section must not dispatch early.
+                c = TestClient(port)
+                try
+                    _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n" *
+                             "Connection: close\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: v\r\n")
+                    sleep(0.15)
+                    @test _try_recv(c)[1] == -1
+                    _send(c, "\r\n")
+                    resp = read_response(c)
+                    @test startswith(resp, "HTTP/1.1 200")
+                    @test endswith(resp, "abc")
                 finally
                     _close(c)
                 end

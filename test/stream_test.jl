@@ -206,5 +206,18 @@ using Ciro.Runtime: dispatch
         @test count("Connection: close", head) == 1
         @test !occursin("keep-alive", head)
         @test occursin("X-Test: 1", head)
+
+        # 205 streaming heads never carry content or chunked framing.
+        n = Ciro.HTTP.serialize_head!(buf, 205, Pair{String,String}[], true, false)
+        head = String(buf[1:n])
+        @test startswith(head, "HTTP/1.1 205 Reset Content\r\n")
+        @test occursin("Content-Length: 0\r\n", head)
+        @test !occursin("Transfer-Encoding", head)
+        @test endswith(head, "\r\n\r\n")
+        n = Ciro.HTTP.serialize_head!(buf, 205, ["Content-Length" => "0"], false, false)
+        head = String(buf[1:n])
+        @test count("Content-Length", head) == 1
+        @test_throws ArgumentError Ciro.HTTP.serialize_head!(
+            buf, 205, ["Content-Length" => "5"], false, false)
     end
 end

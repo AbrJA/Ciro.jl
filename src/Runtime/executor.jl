@@ -131,7 +131,6 @@ end
 @noinline function _execute_job(job::AsyncJob{Ctx,Cat,Rep,H}) where {Ctx,Cat,Rep,H}
     ctx = job.ctx
     catcher = job.catcher
-    reply = job.reply
     return try
         r = job.handler(ctx)
         # `Stream` is handed to the adapter, which frames chunks.

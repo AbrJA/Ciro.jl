@@ -168,6 +168,7 @@ const STATUS = let
     v[200] = "HTTP/1.1 200 OK\r\n"
     v[201] = "HTTP/1.1 201 Created\r\n"
     v[204] = "HTTP/1.1 204 No Content\r\n"
+    v[205] = "HTTP/1.1 205 Reset Content\r\n"
     v[301] = "HTTP/1.1 301 Moved Permanently\r\n"
     v[302] = "HTTP/1.1 302 Found\r\n"
     v[304] = "HTTP/1.1 304 Not Modified\r\n"
