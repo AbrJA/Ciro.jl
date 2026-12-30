@@ -1277,6 +1277,23 @@ end
                             _close(c)
                         end
 
+                        # Repeated chunked requests on one keep-alive connection
+                        # reset the decoder between messages.
+                        c = TestClient(async_port; timeout=10.0)
+                        try
+                            _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\n" *
+                                     "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+                            r1 = read_response(c)
+                            _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\n" *
+                                     "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n" *
+                                     "5\r\nworld\r\n0\r\n\r\n")
+                            r2 = read_response(c)
+                            @test startswith(r1, "HTTP/1.1 200") && endswith(r1, "hello")
+                            @test startswith(r2, "HTTP/1.1 200") && endswith(r2, "world")
+                        finally
+                            _close(c)
+                        end
+
                         # Chunked streaming: incremental body, chunked framing.
                         c = TestClient(async_port; timeout=10.0)
                         try

@@ -53,6 +53,18 @@ HTTPConn(handle::H; max_headers::Int=64) where {H} =
                 UInt8(0), "", 0.0, 0, 0, false, false)
 
 """Reset every field for a new connection, reusing the allocated buffers."""
+# Return the chunked decoder to a fresh start-of-message state. Call for each
+# new chunked request on a reused connection.
+@inline function _reset_decoder!(d::ChunkedDecoder)
+    d.bytes_left_in_chunk = 0
+    d.consume_trailer = 1
+    d._hex_count = 0
+    d._state = 0
+    d._total_read = 0
+    d._total_overhead = 0
+    return d
+end
+
 function http_reset!(st::HTTPConn)
     st.gen += 1
     st.rlen = 0
@@ -89,12 +101,6 @@ function http_reset!(st::HTTPConn)
     st.t_status = 0
     st.t_reported = false
     st.t_streaming = false
-    d = st.decoder
-    d.bytes_left_in_chunk = 0
-    d.consume_trailer = 1
-    d._hex_count = 0
-    d._state = 0
-    d._total_read = 0
-    d._total_overhead = 0
+    _reset_decoder!(st.decoder)
     return st
 end

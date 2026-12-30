@@ -721,6 +721,7 @@ function _prepare_body(io::AbstractIO, st::HTTPConn)
         st.bodylen = 0
         st.chunklen = 0
         st.fed = st.header_len
+        _reset_decoder!(st.decoder)
     elseif cl !== nothing
         if cl > _effective_max_body(io, st)
             response = fail(413, "Content Too Large")
