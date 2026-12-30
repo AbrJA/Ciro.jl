@@ -731,10 +731,11 @@ function _close_uring_io!(io::UringIO, engine::Engine)
         end
         empty!(io.entries)
     end
-    if io.accept_conn !== nothing
-        free_connection!(io.accept_conn)
+    acc = io.accept_conn
+    if acc !== nothing
         io.accept_conn = nothing
         io.accept_armed = false
+        free_connection!(acc)
     end
     for conn in io.conn_pool.pool
         free_connection!(conn)
