@@ -1,21 +1,26 @@
 #!/usr/bin/env julia
-# Ciro.jl benchmark server — mirrors khttp routes for apples-to-apples comparison
-# Run with: julia --threads=auto --project=. benchmarks/ciro_bench.jl
+# Ciro.jl benchmark server — mirrors khttp routes for apples-to-apples comparison.
+#
+# Run directly with:   julia --threads=4 --project=. benchmarks/ciro_bench.jl
+# Or via run_bench.sh with CIRO_PORT / CIRO_BACKEND environment variables.
 using Ciro
 
-# Handlers — same semantics as khttp/src/main.rs
-index(_)       = text("Welcome!")
-get_user(ctx)  = text("User: $(param(ctx, :id))")
-post_user(_)   = text("")
+port = parse(Int, get(ENV, "CIRO_PORT", "8080"))
+backend = Symbol(get(ENV, "CIRO_BACKEND", "auto"))
+host = get(ENV, "CIRO_HOST", "0.0.0.0")
+
+# Same semantics as khttp/src/main.rs: empty body on / and POST /user,
+# parameter echo on GET /user/:id, Content-Type: text/plain.
+const _PLAIN = ("Content-Type" => "text/plain",)
+index(_) = Response(200, _PLAIN, "")
+get_user(ctx) = Response(200, _PLAIN, String(param(ctx, :id)))
+post_user(_) = Response(200, _PLAIN, "")
 
 router = Trie()
-get!(router,  "/",          index)
-get!(router,  "/user/:id",  get_user)
-post!(router, "/user",      post_user)
+get!(router, "/", index)
+get!(router, "/user/:id", get_user)
+post!(router, "/user", post_user)
 
-server = Server(; router, port=8080, host="0.0.0.0")
-
-println("Ciro.jl benchmark server listening on :8080")
-println("Routes: GET /  |  GET /user/:id  |  POST /user")
+server = Server(; router, port, host, backend)
+println("Ciro.jl benchmark server listening on :$port (backend=:$backend)")
 start!(server)
-

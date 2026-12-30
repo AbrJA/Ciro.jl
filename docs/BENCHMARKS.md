@@ -62,11 +62,36 @@ backends); a 1 conexión se ve el costo por request (uring ~38k, sockets ~33k,
 p50 ~23–26 µs). El benchmark sirve para comparar commits en la misma máquina y
 para detectar colapsos/errores; no para afirmar throughput máximo del servidor.
 
-## 3. Comparación contra otros servidores (manual)
+## 3. Comparación contra otros servidores (cliente externo `oha`)
 
-`benchmarks/run_bench.sh` sigue siendo el harness comparativo (khttp Rust vía
-`oha`, keep-alive vs `Connection: close`). Requiere `oha` y los servidores
-levantados a mano; no es gate de CI.
+`benchmarks/run_bench.sh` levanta y limpia procesos separados para Ciro
+`:uring`, Ciro `:sockets` y khttp (Rust), y corre `oha` con la misma
+configuración sobre las mismas rutas (rutas/payloads alineados con
+`benchmarks/khttp/src/main.rs`: `/`, `/user/42`, `POST /user`). Requiere `oha`,
+`curl`, `python3` (parseo JSON) y, si se usa, `taskset`. No es gate de CI.
+
+Comando de la línea base local (4 threads Julia, pinneo servidor 0-7 y cliente
+8-15):
+
+```sh
+DURATION=2s CONNECTIONS=64 SERVER_CPUSET=0-7 CLIENT_CPUSET=8-15 ./benchmarks/run_bench.sh
+```
+
+| Servidor | Modo | GET / req/s | GET /user/42 req/s | POST /user req/s | p99 keep-alive (ms) |
+|---|---|---:|---:|---:|---:|
+| Ciro `:uring` | keep-alive | 434 993 | 393 366 | 383 244 | 0.23–0.33 |
+| Ciro `:uring` | close | 81 043 | 86 101 | 87 230 | 1.69–2.39 |
+| Ciro `:sockets` | keep-alive | 51 745 | 47 579 | 47 343 | 1.62–1.69 |
+| Ciro `:sockets` | close | 16 294 | 16 473 | 16 188 | 12.0–13.7 |
+| khttp (Rust) | keep-alive | 250 127 | 235 945 | 248 636 | 0.10–0.12 |
+| khttp (Rust) | close | 115 355 | 112 033 | 114 900 | 0.74–0.78 |
+
+Lectura local: con cliente externo se ve el headroom real que el cliente libuv
+de `e2e_bench.jl` tapaba: `:uring` (~0.39–0.43M req/s) supera ~8× a
+`:sockets` (un solo loop `@async`, ~48–52k) y ~1.6× a khttp en keep-alive; en
+`Connection: close` uring logra ~81–87k contra ~112–115k de khttp (el costo de
+accept/handshake manda) y sockets ~16k. Los números son de una máquina local;
+repetir el comando en el mismo host antes/después de cambios.
 
 ## 4. Resultados post-cambios (Fases 1–3 + auditoría)
 
