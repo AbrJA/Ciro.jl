@@ -13,13 +13,11 @@ lib/*.dll
 # Docs build
 /docs/build/
 
-# Internal notes (kept locally, not published)
+# Internal notes and gap/plan logs (kept locally, not published)
 /WORKLOG.md
 /ARCHITECTURE.md
 /docs/*.md
 !/docs/DESIGN_LESSONS.md
-!/docs/INFORME_GAPS.md
-!/docs/PLAN_GAPS.md
 !/docs/BENCHMARKS.md
 
 # Benchmarks: harness and comparison server source are versioned;

@@ -11,8 +11,8 @@
 >
 > **Sync 2026-12-29.** Ciro-specific references updated to the current API
 > (`Server{R,L,C,E,T}`, `UringIO`/`SocketsIO`, async executor, streaming).
-> Gap analysis and execution plan live in `docs/INFORME_GAPS.md` and
-> `docs/PLAN_GAPS.md`; measured baselines live in `docs/BENCHMARKS.md`.
+> Gap analysis and execution plans are kept as local working notes
+> (git-ignored); measured baselines live in `docs/BENCHMARKS.md`.
 
 ---
 
@@ -562,10 +562,10 @@ request views, `route!` scratch, `AbstractExecutor`/`AbstractLogger`/
 `AbstractCatcher`/`AbstractTelemetry`, strict limits/timeouts, streaming with
 ack backpressure, wire acceptance suite for both backends).
 
-**Current status and remaining work** are tracked in `docs/INFORME_GAPS.md`
-(evidence per finding) and `docs/PLAN_GAPS.md` (phases/IDs). Historical notes
-that listed already-closed items (`PROBLEMAS_PENDIENTES.md`,
-`INFRA_BLOCKED_FEATURES.md`) were superseded by that pair.
+**Current status and remaining work** are tracked in local working notes
+(git-ignored); measured baselines live in `docs/BENCHMARKS.md`. Historical
+notes that listed already-closed items (`PROBLEMAS_PENDIENTES.md`,
+`INFRA_BLOCKED_FEATURES.md`) were superseded by those notes.
 
 Highest-value rules to keep applying, in order:
 
