@@ -5,8 +5,8 @@ using Ciro.HTTP: HTTPConn, _build_request, parse_request_head!, head_length
 using PicoHTTPParser
 using Sockets
 
-_world_age_handler_sync(ctx) = text("v1")
-_world_age_handler_async(ctx) = text("v1")
+function _world_age_handler_sync end
+function _world_age_handler_async end
 
 function _world_age_wait_ready(port::Int; timeout::Float64=10.0)
     deadline = time() + timeout
@@ -28,9 +28,11 @@ function _world_age_request(port::Int)
         write(sock, "GET /world HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         flush(sock)
         head = String(readuntil(sock, "\r\n\r\n"))
+        sm = match(r"^HTTP/1\.[01] (\d{3})", head)
+        code = sm === nothing ? 0 : parse(Int, sm.captures[1])
         m = match(r"(?i)content-length:\s*(\d+)", head)
         n = m === nothing ? 0 : parse(Int, m.captures[1])
-        return n > 0 ? String(read(sock, n)) : ""
+        return code, n > 0 ? String(read(sock, n)) : ""
     finally
         close(sock)
     end
@@ -440,7 +442,7 @@ Ciro.Interface.intercept(::ThrowingCatcher, err, req) = error("catcher down")
         @test resp.status == 500
     end
 
-    @testset "World age is pinned at start! (restart picks up redefinitions)" begin
+    @testset "World age is pinned at start! (new methods require restart)" begin
         base_port = 23000 + (getpid() % 1000)
         cases = ((:_world_age_handler_sync, () -> SyncExecutor()),
                  (:_world_age_handler_async,
@@ -456,24 +458,26 @@ Ciro.Interface.intercept(::ThrowingCatcher, err, req) = error("catcher down")
             task = Threads.@spawn start!(server; nworkers=1)
             try
                 _world_age_wait_ready(port1)
-                @test _world_age_request(port1) == "v1"
+                @test _world_age_request(port1) ==
+                      (500, "Internal Server Error")
 
-                @eval $handler_name(ctx) = text("v2")
-                # A running server stays in the world age captured at start!.
-                @test _world_age_request(port1) == "v1"
+                # Add the handler method after start!: the running server stays
+                # in its start world, while a fresh start sees the method.
+                @eval $handler_name(ctx) = text("v1")
+                @test _world_age_request(port1) ==
+                      (500, "Internal Server Error")
             finally
                 stop!(server)
                 timedwait(() -> istaskdone(task), 10.0) == :ok ||
                     error("server did not stop")
             end
 
-            # A fresh start after redefinition sees the new method.
             server2 = Server(; router, port=port2, host="127.0.0.1",
                              backend=:sockets, executor=make_executor())
             task2 = Threads.@spawn start!(server2; nworkers=1)
             try
                 _world_age_wait_ready(port2)
-                @test _world_age_request(port2) == "v2"
+                @test _world_age_request(port2) == (200, "v1")
             finally
                 stop!(server2)
                 timedwait(() -> istaskdone(task2), 10.0) == :ok ||
