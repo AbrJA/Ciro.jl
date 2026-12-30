@@ -190,6 +190,11 @@ timeout in 0.1.0. `stop_executor!` drains queued jobs with `503` but does not
 wait for running handlers, and `stream_timeout_ms` only bounds streaming
 responses. Enforce timeouts inside handlers for external calls.
 
+Handler and catcher code runs in the world age captured at `start!`. Redefining
+a handler method while a server is running does not affect that server; call
+`stop!` and `start!` again to pick up newly defined methods. Per-request reply
+callbacks are not subject to this restriction.
+
 ### Streaming and Server-Sent Events
 
 A streaming body runs on an async worker; each write is flushed with

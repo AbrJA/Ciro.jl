@@ -138,7 +138,7 @@ informativo en `docs/BENCHMARKS.md`.
 | C1 | **Cerrado**: `UringIO.replies` acotada, replies síncronos inline, cierre/drenado en shutdown, tests |
 | C2 | **Mitigado con decisión**: el contador de admisión sigue global para preservar `max_connections` exacto; padding de cache line respecto de `running`. Métricas por request sí shardeadas (C3) |
 | C3 | **Cerrado**: `ServerMetrics` con shards por thread y snapshot agregado, test concurrente |
-| C4 | **Parcial**: `AsyncJob{Ctx,Cat,Rep}` + function barrier; `handler::Any` y `invokelatest` quedan por `RouteResult` sin tipar y contrato de world-age (documentado como limitación intencional) |
+| C4 | **Parcial**: `AsyncJob{Ctx,Cat,Rep,H}` con handler tipado y function barrier; handler/catcher directos sin `invokelatest` (quedan 2 usos para replies por request) y world-age fijado en `start!` con tests de redefinición/restart; `RouteResult.handler/params::Any` queda por el router dinámico |
 | C5 | **Cerrado**: engines fijados con `Threads.@threads :static`; `nworkers <= nthreads()`; test de pinneo |
 | C6 | **Cerrado**: documentado `SocketsIO` single-loop + snapshot scratch reusable |
 | C7 | **Cerrado**: caché de Date con campos atómicos acquire/release + test multihilo |
@@ -193,15 +193,25 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
 
 1. **JLL nativo (F1)**: bloqueado por Yggdrasil PR 16239; `build_tarballs.jl`
    local listo. Hacer el pin actualizado después de ABI v2.
-2. **Tipado de `RouteResult`/router y retiro de `invokelatest` (Z3/C4)**:
-   `handler::Any`, `params::Any`, `RequestContext` erase; requiere routing
-   compilado y contrato de world-age con tests de redefinición/hot-reload.
-3. **AOT/`--trim`**: no soportado ni medido; refactor trim-safe pendiente.
+2. **Tipado de `RouteResult`/router (Z3) y replies**: `handler::Any`,
+   `params::Any`, `RequestContext` erase; requiere routing compilado. El
+   contrato de world-age ya quedó fijado en `start!` con tests de
+   redefinición/restart; handler/catcher ya no usan `invokelatest` (solo quedan
+   2 usos en replies por request, creados después de los workers).
+3. **AOT/`--trim`**: no soportado/testado. Spike con Julia 1.13.5 `juliac
+   --trim=unsafe-warn` sobre una app sockets mínima: 286 errores de trim
+   verification (dominados por `repr`/show en errores de registro, `Endpoint`
+   dinámico, `RouteResult.handler::Any`/`_invoke`, y path/ABI de la librería
+   nativa); el binario compilado falla al ejecutar con `MethodError` en
+   `Endpoint`. Requiere router compilado/estático, limpieza de errores con
+   `repr`/show y estrategia de bundling nativo (JLL o lib explícita).
 4. **Parsers auxiliares**: `parse_content_type`/cookies son split simples
    (no manejan `;`/comillas escapadas complejas); multipart es más estricto.
-5. **Cobertura**: falta fuzz/property testing de parser/multipart y soak de
-   horas en CI; `@inferred` guards dispersos fuera de routing; tests nativos
-   corren solo en Linux (por diseño del backend).
+5. **Cobertura**: fuzz/property determinista y soak mixto ya están en
+   `test/fuzz_test.jl` y `benchmarks/soak.jl` (workflow programado
+   `.github/workflows/soak.yml`); falta soak de horas local/manual y más
+   `@inferred` guards fuera de routing; tests nativos corren solo en Linux
+   (por diseño del backend).
 6. **Extras fuera de alcance 0.1.0**: TLS, HTTP/2, WebSockets, static files;
    documentados como no implementados.
 
@@ -240,11 +250,13 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
   retira a mitad de `sleep`).
 - **Request path async (medido con cliente externo)**: el snapshot compacto
   de request (`_async_request_context`) reduce `copy(ctx)` de ~2.0→0.22 µs/req
-  y mejora async keep-alive +11–30% throughput / −15–20% CPU. Ablación de
-  `invokelatest`: solo ~4–6% CPU async (83 ns/llamada ×2); se mantiene por
-  world-age/hot-reload. Microbench sync: build 257 ns/272 B, dispatch 188 ns,
-  handler 38 ns, serialize 86 ns; tipar `RouteResult` queda sin justificar
-  frente al costo de syscalls/io_uring y del mismo `_build_request`.
+  y mejora async keep-alive +11–30% throughput / −15–20% CPU. La ablación de
+  `invokelatest` dio ~4–6% CPU async (83 ns/llamada ×2); luego se fijó el
+  contrato de world-age en `start!`, se tipó `AsyncJob{...,H}` y se retiró de
+  handler/catcher (quedan solo replies por request para callbacks creados
+  después de los workers). Microbench sync: build 257 ns/272 B, dispatch
+  188 ns, handler 38 ns, serialize 86 ns; tipar `RouteResult` queda sin
+  justificar frente al costo de syscalls/io_uring y del mismo `_build_request`.
 - **`AccessLog` single-write**: la línea completa se arma en un `IOBuffer`
   reutilizable (además del buffer de path escapado) y se emite con un solo
   `write` bajo lock; test con IO que cuenta `unsafe_write` (1 por línea).
@@ -255,3 +267,19 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
   `body_timeout_ms`, y los rechazos con framing ambiguo/malformado cierran
   directo. Tests de EOF limpio sin RST para 431+CL, 400+CL, 400+chunked,
   413 chunked anticipado y timeout de drain.
+- **`ChunkedDecoder` entre requests keep-alive**: el soak/fuzz encontró que un
+  segundo request `Transfer-Encoding: chunked` en la misma conexión veía su
+  body vacío porque el decoder no se reseteaba; `_reset_decoder!` se aplica al
+  preparar cada body chunked, con regresión en fuzz y acceptance async
+  (ambos backends).
+- **World-age y `AsyncJob` (C4)**: contrato fijado en `start!` (redefinir
+  handler/catcher requiere `stop!`/`start!`, documentado y probado en sync y
+  async); `AsyncJob{Ctx,Cat,Rep,H}` tipa el handler y handler/catcher corren
+  sin `Base.invokelatest`; solo quedan 2 usos para replies por request
+  (callbacks que pueden crearse después de los workers).
+- **Fuzz/property y soak**: `test/fuzz_test.jl` (invariancia a splits de bytes,
+  requests válidos/inválidos aleatorios, multipart mutado, paridad frozen vs
+  generic del router) se ejecuta en la suite con seeds fijas; `benchmarks/soak.jl`
+  mezcla tráfico/abusos y valida drenaje, fd/RSS y `/status`; workflow
+  programado/extendido en `.github/workflows/soak.yml`.
+- **Spike AOT/`--trim`**: documentado en pendiente 3; no habilitado en 0.1.0.

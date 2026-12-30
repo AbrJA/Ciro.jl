@@ -43,9 +43,13 @@ Ciro.jl
 - `AsyncExecutor` runs handlers on a bounded set of worker tasks. Requests cross
   the boundary as a compact owned snapshot (one byte copy of the head/body plus
   views and route-param ranges; `copy(ctx)` still materializes plain strings);
-  replies/stream chunks come back through a bounded per-engine queue (capacity
-  `max_pending + workers + margin`) and are delivered on the event-loop thread
-  with a connection generation check.
+  `AsyncJob` tracks the concrete handler type, and handler/catcher execution is
+  pinned to the world age captured at `start!` (redefinition requires
+  `stop!`/`start!`; per-request reply callbacks use `Base.invokelatest` because
+  callers may create them after workers start). Replies/stream chunks come back
+  through a bounded per-engine queue (capacity `max_pending + workers + margin`)
+  and are delivered on the event-loop thread with a connection generation
+  check.
   Synchronous replies (early 404/405/501 and shed responses) are delivered
   inline on the loop thread instead of entering the queue.
 - Streaming is backpressured per chunk: the worker blocks on an `ack` channel
@@ -73,12 +77,16 @@ before the final completion.
 JULIA_NUM_THREADS=4 julia --project=. -e 'using Pkg; Pkg.test()'
 julia --project=. benchmarks/alloc_bench.jl   # strict allocation budgets
 julia --project=. benchmarks/e2e_bench.jl     # informational latency/throughput
+julia --project=. benchmarks/soak.jl --backend=uring --duration=60
 ```
 
-The test suite includes Aqua, JET, and wire-level acceptance tests that start
-real servers for both backends. The `julia` blocks in the README (except the
-installation and server-start examples) are also executed by the tests. Local
-baselines and methodology live in `docs/BENCHMARKS.md`.
+The test suite includes Aqua, JET, wire-level acceptance tests that start real
+servers for both backends, and a deterministic fuzz/property suite
+(`test/fuzz_test.jl`; scale it with `CIRO_FUZZ_ITERS`/`CIRO_FUZZ_SEED`). The
+`julia` blocks in the README (except the installation and server-start
+examples) are also executed by the tests. Local baselines and methodology live
+in `docs/BENCHMARKS.md`; the scheduled CI workflow runs extended fuzz and
+mixed-traffic soak against both backends.
 
 ## Status and Limitations
 
@@ -88,9 +96,16 @@ baselines and methodology live in `docs/BENCHMARKS.md`.
 - JLL binary distribution is not wired yet (pending the Yggdrasil recipe);
   builds use `lib/ciro.so` from the checkout.
 - AOT/`--trim` is not supported or tested in 0.1.0; the package relies on
-  normal Julia compilation/precompilation. Some dynamic dispatch
-  (`Base.invokelatest`, `Any` handler/params fields) is intentionally kept for
-  world-age correctness and router generality.
+  normal Julia compilation/precompilation. A `juliac --trim=unsafe-warn` spike
+  reports unresolved dynamic calls (`Endpoint` construction,
+  `RouteResult.handler/params::Any`, error-path `repr`/show and native-library
+  loading/ABI error formatting) and its binary fails at runtime. Making this
+  work requires a compiled/static router path and a native-library bundling
+  strategy (JLL or explicit bundle).
+- Handler/catcher code is pinned to the world age at `start!`: redefine a
+  handler and `stop!`/`start!` to activate it. Per-request reply callbacks
+  remain latest-world via `Base.invokelatest`; dynamic router fields
+  (`RouteResult.handler/params::Any`) remain for router generality.
 - SIGTERM cannot be intercepted by Julia code; stop with `stop!` or SIGINT.
 - HTTP/1.1 only; no TLS or HTTP/2 (terminate TLS at a reverse proxy).
 - Streaming and SSE require `AsyncExecutor` and hold one worker per open

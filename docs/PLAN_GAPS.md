@@ -98,8 +98,9 @@ Objetivo: colas acotadas explícitas, sin data races, menos contención global.
   closures por request. Si el beneficio es claro: tipar `AsyncJob`/reply target
   sin romper handlers heterogéneos. **No** quitar `invokelatest` todavía.
   Hecho parcial: `AsyncJob{Ctx,Cat,Rep}` + `_execute_job` function barrier;
-  `handler` sigue `Any` porque `RouteResult.handler` es `Any` (tiparlo requiere
-  routing compilado/Z3, diferido). `invokelatest` se mantiene a propósito.
+  actualizado luego a `AsyncJob{...,H}` (ver 3.4). `RouteResult.handler` sigue
+  `Any` (tiparlo requiere routing compilado/Z3, diferido). `invokelatest` se
+  mantiene a propósito solo para replies.
 - [x] **2.6 (C5)** Garantizar o documentar afinidad de engine por thread: probar
   `Threads.@threads :static` o equivalente con tareas sticky; agregar test que
   valide que cada engine corre en su thread bajo `JULIA_NUM_THREADS=4`; si no es
@@ -126,12 +127,14 @@ Objetivo: colas acotadas explícitas, sin data races, menos contención global.
   bajo lock (o justificar el costo con medición).
   Hecho: `_escape_log_field!` + `AccessLog.buf` bajo lock; escritura en una
   sección crítica.
-- [ ] **3.4 (C4, parte 2)** Retirar `invokelatest` donde sea seguro con diseño de
+- [x] **3.4 (C4, parte 2)** Retirar `invokelatest` donde sea seguro con diseño de
   world-age explícito; tests de ciclos `start!/stop!` y redefinición de handler;
   benchmark end-to-end mostrando impacto o documentar por qué se deja.
-  Diferido: se documenta como limitación intencional en `architecture.md` y
-  `CHANGELOG.md`; requiere contrato de world-age y tests de redefinición de
-  handlers antes de tocarlo (el beneficio medido de `invokelatest` es 32 B/job).
+  Hecho: world-age fijado en `start!` (redefinir handler/catcher requiere
+  `stop!/start!`; tests sync/async), `AsyncJob{Ctx,Cat,Rep,H}` con handler
+  tipado y handler/catcher directos. Quedan 2 `Base.invokelatest` solo para
+  replies por request (callbacks creados después de los workers), documentado
+  en `architecture.md`/`CHANGELOG.md`.
 - [x] **3.5 (F1)** Dejar JLL documentado como bloqueado (Yggdrasil 16239) en
   `INFRA_BLOCKED_FEATURES`/README; no bloquear el camino crítico.
 - Salida: `G5`, `G1`, `G2`, `G4`; sin allocations nuevas en hot path.
@@ -176,9 +179,14 @@ Objetivo: colas acotadas explícitas, sin data races, menos contención global.
   (default 30 s, 0 off) en ambos backends con aborto de write sockets y fix de
   deadline en handlers; hook `on_close(engine)` con orden ring-exit→free
   `conn_t`; benchmark externo `run_bench.sh` para uring/sockets/khttp.
-- [ ] **Siguiente iteración (documentado en `INFORME_GAPS.md`)**: drain de
-  rechazos chunked, JLL (bloqueado), tipado `RouteResult`/retiro
-  `invokelatest`, AOT/`--trim`, `AccessLog` single-write, soak/fuzz extendidos.
+- [x] **Siguiente iteración (documentado en `INFORME_GAPS.md`)**: drain de
+  rechazos chunked/400/431, `AccessLog` single-write, fuzz/property + soak
+  (`test/fuzz_test.jl`, `benchmarks/soak.jl`, workflow programado) y
+  world-age fijado en `start!` con `AsyncJob` tipado (handler/catcher sin
+  `invokelatest`; replies con `invokelatest` documentado). Quedan JLL
+  (bloqueado), tipado `RouteResult`/router (compiled router) y AOT/`--trim`
+  (spike documentado: requiere compiled router + limpieza trim + bundling
+  nativo).
 
 ## Orden y dependencias
 

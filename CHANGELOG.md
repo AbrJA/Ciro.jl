@@ -22,6 +22,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 - CI gates for allocation budgets, docs build, a single-thread test job and an
   informational benchmark job; Linux CI asserts that the native backend is
   active instead of silently skipped.
+- Deterministic fuzz/property suite (`test/fuzz_test.jl`): HTTP state-machine
+  chunk-split invariance, randomized valid/malformed request bytes, multipart
+  randomized forms/mutations, and frozen-vs-generic router parity. Iteration
+  count/seed are configurable via `CIRO_FUZZ_ITERS`/`CIRO_FUZZ_SEED`.
+- `benchmarks/soak.jl` mixed-traffic soak (keep-alive, close, CL/chunked POST,
+  streams, async, early rejections, partial headers and peer RSTs) with
+  `/status`, RSS and fd checks; scheduled/extended fuzz workflow in
+  `.github/workflows/soak.yml`.
 
 ### Changed
 
@@ -33,9 +41,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   inline on the loop thread and the queue is closed/drained on shutdown.
 - `ServerMetrics` counters are sharded per thread (snapshot sums shards) to
   avoid global atomic contention per request.
-- `AsyncJob` is parametric over context/catcher/reply types with a function
-  barrier in the async worker; `Base.invokelatest` is intentionally retained
-  for user handlers/catchers across `start!`/`stop!` cycles.
+- `AsyncJob` is parametric over context/catcher/reply and handler types with a
+  function barrier in the async worker. Handler/catcher execution is pinned to
+  the world age captured at `start!`; redefining handler methods requires
+  `stop!`/`start!`. Per-request reply callbacks remain invoked via
+  `Base.invokelatest` because callers may create them after workers start.
 - `SocketsIO` reuses a per-connection read buffer and a sweep snapshot scratch
   (no `readavailable`/`collect` allocations in the socket loop); `AccessLog`
   reuses lock-protected path and line buffers and emits each line with one
@@ -65,6 +75,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   contained as `500`/connection close instead of killing an event loop or
   worker; `AsyncExecutor` workers survive catcher failures and keep pending
   accounting consistent across `stop!`/`start!` with an in-flight handler.
+- Chunked request bodies on a reused keep-alive connection could lose their
+  body after the first request because the `ChunkedDecoder` state was not
+  reset; every new chunked request now resets the decoder before feeding the
+  body (found by the fuzz/soak harness; regression tests in fuzz and async
+  wire acceptance).
 - Early `413` on an oversized `Content-Length` drains the declared body before
   closing (bounded by `body_timeout`), avoiding RST mid-upload; handler/stream
   `Connection: close` headers are honored.
@@ -123,8 +138,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Known limitations
 
 - JLL binary distribution is still blocked on the Yggdrasil recipe (PR 16239).
-- AOT/`--trim` is not supported or tested in 0.1.0.
-- `Base.invokelatest` removal awaits a documented world-age contract and tests
-  for repeated `start!`/`stop!` plus handler redefinition.
+- AOT/`--trim` is not supported or tested in 0.1.0. A Julia 1.13 `juliac
+  --trim=unsafe-warn` spike currently reports unresolved dynamic calls
+  (`Endpoint` construction, `RouteResult.handler/params::Any`, `repr`/show on
+  error paths, native library path/ABI error formatting) and its binary fails at
+  runtime; a compiled/static router and native-library bundling strategy are
+  prerequisites.
+- Handler/catcher code runs in the world age captured at `start!`: redefine a
+  handler and call `stop!`/`start!` to activate it (per-request reply callbacks
+  are still invoked in the latest world).
 - Early rejections without unambiguous framing (partial oversized headers or
   malformed `Content-Length`/`Transfer-Encoding`) close immediately.

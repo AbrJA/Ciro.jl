@@ -83,12 +83,15 @@ start!(server)
   binary distribution is still pending (build with `make -C lib`).
 - io_uring engines are pinned one per Julia thread, so `nworkers` must not
   exceed `Threads.nthreads()`; leave a thread free when using `AsyncExecutor`.
-- AOT/`--trim` is not supported or tested in 0.1.0.
+- AOT/`--trim` is not supported or tested in 0.1.0 (a Julia 1.13 `juliac`
+  spike still hits dynamic handler/route dispatch and native-library loading).
 - SIGTERM cannot be intercepted by Julia code; stop with `stop!` or SIGINT.
 - HTTP/1.1 only; no TLS or HTTP/2 (terminate TLS at a reverse proxy).
 - Streaming and SSE require `AsyncExecutor` and hold one worker per open
   stream; async handlers have no cancellation or per-handler timeout in 0.1.0
   (see [Architecture](docs/src/architecture.md#status-and-limitations)).
+- Handlers/catchers run in the world age captured at `start!`: redefine a
+  handler and call `stop!`/`start!` to activate it.
 - Performance: `benchmarks/alloc_bench.jl` is a strict CI allocation gate;
   latency/throughput baselines and methodology are in
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md).

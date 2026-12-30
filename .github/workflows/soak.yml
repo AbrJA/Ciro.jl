@@ -1,0 +1,61 @@
+name: Fuzz and soak
+on:
+  schedule:
+    - cron: "17 3 * * 6"
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "Soak duration per backend (seconds)"
+        required: false
+        default: "600"
+jobs:
+  fuzz-extended:
+    name: Extended fuzz (Julia ${{ matrix.version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1'
+          - 'lts'
+    env:
+      JULIA_NUM_THREADS: 4
+      CIRO_FUZZ_ITERS: 2000
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Extended fuzz/property tests
+        run: julia --project=. test/fuzz_test.jl
+  soak:
+    name: Mixed-traffic soak (uring + sockets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SOAK_DURATION: ${{ github.event.inputs.duration || '300' }}
+      JULIA_NUM_THREADS: 4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - name: Build native io_uring backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liburing-dev
+          make -C lib
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Soak io_uring backend
+        run: |
+          julia --project=. benchmarks/soak.jl --backend=uring \
+            --duration="$SOAK_DURATION" --connections=8 --threads=4 \
+            --workers=2 --timeout=30
+      - name: Soak sockets backend
+        run: |
+          julia --project=. benchmarks/soak.jl --backend=sockets \
+            --duration="$SOAK_DURATION" --connections=8 --threads=4 \
+            --workers=2 --timeout=30
