@@ -1534,6 +1534,22 @@ end
                 end
             end
 
+            @testset "sync handler time is not bounded by header timeout" begin
+                slowp = port + 18
+                sslow = _start_server(slowp; threads=2,
+                    extra=", header_timeout_ms=100, backend=:sockets")
+                try
+                    _wait_ready(slowp)
+                    resp = roundtrip(slowp,
+                        "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+                        timeout=5.0)
+                    @test resp !== nothing && startswith(resp, "HTTP/1.1 200") &&
+                          endswith(resp, "slow")
+                finally
+                    _kill_server(sslow)
+                end
+            end
+
             @testset "write_timeout_ms (both backends)" begin
                 for backend in (:uring, :sockets)
                     wp = port + (backend === :uring ? 14 : 15)

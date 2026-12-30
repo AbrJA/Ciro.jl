@@ -838,8 +838,11 @@ function _complete_request(io::AbstractIO, st::HTTPConn)
 
     # Dispatch while the request views are still valid; a synchronous backend
     # serializes the response here, an asynchronous one only queues the job
-    # (dispatch_async copies the request before returning).
+    # (dispatch_async copies the request before returning). Handler execution
+    # has no deadline of its own, so clear any header/body phase deadline until
+    # a response is actually queued (which sets the write deadline).
     st.phase = :writing
+    st.deadline = 0.0
     deferred = io_dispatch_async(io, st, req)
     st.retired && return   # a failed synchronous write may have finalized us
 

@@ -87,6 +87,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   the ring first (cancelling pending SQEs), then finalizes active connections
   (fds, pending buffers, `conn_t`) and frees pooled native connections so a
   fatal loop error does not leak resources.
+- Handler execution no longer inherits the header/body phase deadline: the
+  deadline is cleared while dispatch runs and replaced by the write deadline
+  once a response is queued (a slow sync handler on `:sockets` could otherwise
+  be retired by `header_timeout_ms` while yielding in `sleep`).
 - `write_timeout_ms` (default `30_000`, `0` disables): ordinary response
   writes now get a write-phase deadline on both backends (fixing the stale
   header/body deadline during `:writing`); the Sockets adapter marks the write
