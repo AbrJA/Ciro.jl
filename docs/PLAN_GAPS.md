@@ -171,10 +171,14 @@ Objetivo: colas acotadas explícitas, sin data races, menos contención global.
   `serialize_response!` revalida headers.
 - [x] Tests de regresión agregados; suite 1443/1443 en 1.13.5 y 1.10.14; docs
   build OK; e2e sin regresión.
-- [ ] **Siguiente iteración (documentado en `INFORME_GAPS.md`)**: wakeup
-  `eventfd`/poll-SQE para replies uring (hoy timeout 5 ms), drain de rechazos
-  chunked, JLL (bloqueado), tipado `RouteResult`/retiro `invokelatest`,
-  AOT/`--trim`, soak/fuzz extendidos.
+- [x] **Fase 6 post-auditoría (2026-12-30)**: wakeup `eventfd` +
+  `IORING_OP_READ` (ABI v2) + `io_post!` centralizado; `write_timeout_ms`
+  (default 30 s, 0 off) en ambos backends con aborto de write sockets y fix de
+  deadline en handlers; hook `on_close(engine)` con orden ring-exit→free
+  `conn_t`; benchmark externo `run_bench.sh` para uring/sockets/khttp.
+- [ ] **Siguiente iteración (documentado en `INFORME_GAPS.md`)**: drain de
+  rechazos chunked, JLL (bloqueado), tipado `RouteResult`/retiro
+  `invokelatest`, AOT/`--trim`, `AccessLog` single-write, soak/fuzz extendidos.
 
 ## Orden y dependencias
 

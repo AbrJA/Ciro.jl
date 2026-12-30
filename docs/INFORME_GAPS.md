@@ -191,30 +191,46 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
 
 ### Pendiente / no completamente implementado
 
-1. **Wakeup uring para replies de workers (P1 performance)**: el loop despierta
-   por timeout de 5 ms; con I/O ocioso un reply/stream chunk asíncrono puede
-   esperar hasta ~5 ms. Requiere `eventfd` + `IORING_OP_POLL_ADD` en C (ABI bump)
-   y rearme en el loop.
-2. **Drain de rechazos en chunked/431/400**: solo se drena `Content-Length`
+1. **Drain de rechazos en chunked/431/400**: solo se drena `Content-Length`
    temprano; límites excedidos durante chunked cierran de inmediato (posible
    RST en clientes que siguen subiendo).
-3. **JLL nativo (F1)**: bloqueado por Yggdrasil PR 16239; `build_tarballs.jl`
-   local listo.
-4. **Tipado de `RouteResult`/router y retiro de `invokelatest` (Z3/C4)**:
+2. **JLL nativo (F1)**: bloqueado por Yggdrasil PR 16239; `build_tarballs.jl`
+   local listo. Hacer el pin actualizado después de ABI v2.
+3. **Tipado de `RouteResult`/router y retiro de `invokelatest` (Z3/C4)**:
    `handler::Any`, `params::Any`, `RequestContext` erase; requiere routing
    compilado y contrato de world-age con tests de redefinición/hot-reload.
-5. **AOT/`--trim`**: no soportado ni medido; refactor trim-safe pendiente.
-6. **Parsers auxiliares**: `parse_content_type`/cookies son split simples
+4. **AOT/`--trim`**: no soportado ni medido; refactor trim-safe pendiente.
+5. **Parsers auxiliares**: `parse_content_type`/cookies son split simples
    (no manejan `;`/comillas escapadas complejas); multipart es más estricto.
-7. **Engine error fatal**: si el loop muere por error fatal, las conexiones
-   aceptadas en ese engine no tienen hook de cleanup antes de `close_engine!`
-   (camino normal de drain sí cierra todo).
-8. **Límites/tiempos de escritura**: sin `write_timeout` ni `send_timeout` en
-   sockets; un cliente que no lee puede bloquear el loop portable.
-9. **`AccessLog`**: línea construida con varias escrituras bajo lock (atómica
+6. **`AccessLog`**: línea construida con varias escrituras bajo lock (atómica
    entre AccessLog, no single-write); buffer de línea reutilizable pendiente.
-10. **Cobertura**: falta fuzz/property testing de parser/multipart y soak de
-    horas en CI; `@inferred` guards dispersos fuera de routing; tests nativos
-    corren solo en Linux (por diseño del backend).
-11. **Extras fuera de alcance 0.1.0**: TLS, HTTP/2, WebSockets, static files;
-    documentados como no implementados.
+7. **Cobertura**: falta fuzz/property testing de parser/multipart y soak de
+   horas en CI; `@inferred` guards dispersos fuera de routing; tests nativos
+   corren solo en Linux (por diseño del backend).
+8. **Extras fuera de alcance 0.1.0**: TLS, HTTP/2, WebSockets, static files;
+   documentados como no implementados.
+
+### Cerrado en la pasada post-auditoría (2026-12-30)
+
+- **Wakeup uring (P1)**: `eventfd(EFD_NONBLOCK|EFD_CLOEXEC)` + `IORING_OP_READ`
+  (spike kernel 6.18 sin `-EAGAIN`/io-wq), centinela `WAKE` propio (no NULL),
+  `wake_pending` coalescing con limpieza antes del drain, rearme explícito y
+  `io_post!`/`_UringSink` para todos los mensajes worker→loop; ABI v2.
+  Medición: reply async tras idle p50 5.219→3.602 ms; gap SSE 5.066→3.542 ms
+  (con `sleep(2ms)` midiendo ~3.09 ms, el overhead de wake bajó de ~2.1 a
+  ~0.4–0.5 ms).
+- **Escritura lenta**: `write_timeout_ms` (default `30_000`, `0` desactiva) en
+  ambos backends; deadline en `:working→:writing` sin arrastrar deadlines de
+  headers/body; sockets marca `inflight=:write` antes de ceder y aborta con
+  `shutdown` del fd (compatible LTS vía `Base._fd`). Streaming sigue regido
+  solo por `stream_timeout_ms`. Tests con cliente que no lee y con stream lento.
+- **Cleanup fatal del engine**: hook `on_close(engine)` en factory de 4-tuple;
+  orden `stop_wake` → `close_engine!` (cancela SQEs) → finalizar conexiones →
+  liberar `conn_t` pooled; test de fallo inducido y de teardown unitario.
+- **Benchmark externo**: `run_bench.sh` levanta/limpia Ciro `:uring`,
+  Ciro `:sockets` y khttp en procesos separados y corre `oha` con pinneo
+  opcional; resultados locales: uring ~0.39–0.43M req/s keep-alive vs sockets
+  ~48–52k vs khttp ~236–250k (ver `docs/BENCHMARKS.md`).
+- **Bug de deadline derivado**: al ejecutar handlers se limpia el deadline de
+  fase (un handler sync lento en sockets con `header_timeout_ms` bajo ya no se
+  retira a mitad de `sleep`).

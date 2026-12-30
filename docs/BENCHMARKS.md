@@ -105,9 +105,10 @@ repetir el comando en el mismo host antes/después de cambios.
 - `wait_completion`/`poll_completion`: 0 B por llamada con `Ref` locales; se
   probó guardar los `Ref` en `Engine` y empeoró a 32 B por llamada, por lo que
   se descartó (medido con `@allocated`).
-- Suite completa: 1443/1443 en Julia 1.13.5 y 1.10.14 (incluye RST/body
-  parcial, early-413 drain, pinneo/ABI/shards, errores de catcher/logger y
-  `Connection: close`).
+- Suite completa final: **1483/1483** en Julia 1.13.5 y 1.10.14 (incluye
+  RST/body parcial, early-413 drain, pinneo/ABI/shards, errores de
+  catcher/logger, `Connection: close`, eventfd wake/rearm, write_timeout en
+  ambos backends, cleanup fatal y benchmark de deadline de handler).
 
 ## 5. Probe de latencia async tras idle y cadencia SSE
 
