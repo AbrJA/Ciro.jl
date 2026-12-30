@@ -25,7 +25,7 @@ time. Never call a native symbol without checking this first: `using Ciro` and
 the transport-independent pipeline must work without the backend present.
 """
 const _LIB_AVAILABLE = Ref(false)
-const _EXPECTED_ABI_VERSION = 1
+const _EXPECTED_ABI_VERSION = 2
 const _NATIVE_ABI = Ref(0)
 const _NATIVE_ERROR = Ref("")
 
@@ -119,12 +119,13 @@ end
 # Public API
 export IOUringBackend, io_uring_available, abi_version, start_backend!,
        Engine, Connection, ConnectionPool, BufferPool,
-       EventType, ACCEPT, READ, WRITE,
+       EventType, ACCEPT, READ, WRITE, WAKE,
        CompletionEvent,
        # Engine lifecycle
        init_engine, close_engine!,
        # Operations
        queue_multishot_accept!, queue_write!,
+       queue_wakeup_read!, wake_engine!,
        submit!, wait_completion, poll_completion,
        # Fast-path combined operations
        accept_and_queue_read!, queue_read_reuse!,

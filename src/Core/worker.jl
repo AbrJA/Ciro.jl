@@ -89,6 +89,23 @@ end
     return
 end
 
+struct _UringSink{I}
+    io :: I
+end
+
+"""Worker-side destination for outbound stream messages: a bounded Channel
+(sockets adapter / protocol tests) or the uring wake-aware sink."""
+const _PostTarget = Union{Channel,_UringSink}
+
+@inline function _post!(channel::Channel, msg::_Outbound)::Bool
+    try
+        put!(channel, msg)
+        return true
+    catch
+        return false
+    end
+end
+
 """
     _run_stream(outbound, st, gen, stream, is_head)
 
@@ -98,14 +115,10 @@ body ends or the connection is gone; the event loop fails the handshake by
 closing `ack`. `is_head` is captured on the event-loop thread so the worker
 never reads connection state cross-thread.
 """
-function _run_stream(outbound::Channel, st::S, gen::UInt64, stream::Stream,
+function _run_stream(outbound::_PostTarget, st::S, gen::UInt64, stream::Stream,
                      is_head::Bool) where {S <: HTTPConn}
     ack = Channel{Bool}(1)
-    try
-        put!(outbound, _StreamBegin(st, gen, stream, ack))
-    catch
-        return
-    end
+    _post!(outbound, _StreamBegin(st, gen, stream, ack)) || return
     started = try
         take!(ack)
     catch
@@ -116,21 +129,12 @@ function _run_stream(outbound::Channel, st::S, gen::UInt64, stream::Stream,
     if is_head
         # HEAD: the head was sent without body framing; never run the body
         # (an SSE body would otherwise run forever discarding chunks).
-        try
-            put!(outbound, _StreamEnd(st, gen))
-        catch
-        end
+        _post!(outbound, _StreamEnd(st, gen))
         return
     end
 
     send = bytes -> begin
-        ok = try
-            put!(outbound, _StreamChunk(st, gen, bytes, ack))
-            true
-        catch
-            false
-        end
-        ok || return false
+        _post!(outbound, _StreamChunk(st, gen, bytes, ack)) || return false
         return try
             take!(ack)
         catch
@@ -138,10 +142,7 @@ function _run_stream(outbound::Channel, st::S, gen::UInt64, stream::Stream,
         end
     end
     finish = () -> begin
-        try
-            put!(outbound, _StreamEnd(st, gen))
-        catch
-        end
+        _post!(outbound, _StreamEnd(st, gen))
         return nothing
     end
 
@@ -175,6 +176,10 @@ mutable struct UringIO{S <: Server} <: AbstractIO
     replies   :: Channel{_OutboundMsg{HTTPConn{Connection}}}
     owner_task :: Task
     replies_closed :: Bool
+    wake_pending :: Threads.Atomic{Bool}
+    wake_closed  :: Threads.Atomic{Bool}
+    active_wakers:: Threads.Atomic{Int}
+    wake_armed   :: Bool
     accept_conn :: Union{Nothing, Connection}
     accept_armed :: Bool
     accept_backoff_until :: Float64
@@ -204,6 +209,8 @@ function UringIO(server::S, engine::Engine; reply_capacity::Int=64) where {S <: 
                       HTTPConn{Connection}[], HTTPConn{Connection}[], 0.0, 0.0,
                       Channel{_OutboundMsg{HTTPConn{Connection}}}(reply_capacity),
                       current_task(), false,
+                      Threads.Atomic{Bool}(false), Threads.Atomic{Bool}(false),
+                      Threads.Atomic{Int}(0), true,
                       nothing, false, 0.0)
 end
 
@@ -316,7 +323,7 @@ io_route(io::UringIO, method::UInt8, path::AbstractString, captures) =
     route!(io.server.router, method, path, captures)
 
 """Async handlers run away from this thread; their responses and stream chunks
-are posted to `io.replies` and delivered from `_worker_tick!`
+are posted to `io.replies` and delivered from `_worker_tick!`/the wake handler
 (generation-checked, so messages for a recycled connection are dropped)."""
 function io_dispatch_async(io::UringIO, st::HTTPConn{Connection}, req::Request)::Bool
     if isasync(io.server.executor)
@@ -324,9 +331,9 @@ function io_dispatch_async(io::UringIO, st::HTTPConn{Connection}, req::Request):
         is_head = st.stream_head
         reply = payload -> begin
             if payload isa Stream
-                _run_stream(io.replies, st, gen, payload, is_head)
+                _run_stream(_UringSink(io), st, gen, payload, is_head)
             else
-                _enqueue_reply!(io, _Reply(st, gen, payload))
+                _post_uring!(io, _Reply(st, gen, payload))
             end
         end
         return dispatch_async(io.server.router, io.server.executor, _catcher(io),
@@ -336,18 +343,55 @@ function io_dispatch_async(io::UringIO, st::HTTPConn{Connection}, req::Request):
     return false
 end
 
-"""Queue a worker reply on the bounded loop channel, or deliver inline when
-called synchronously from the event-loop task (early 404/405/501 and shed
-responses). Blocking on a full channel from the loop thread would deadlock."""
-function _enqueue_reply!(io::UringIO, msg::_Outbound)
+@inline _post!(sink::_UringSink, msg::_Outbound)::Bool = _post_uring!(sink.io, msg)
+
+"""Wake the engine from a worker thread if a wake is not already pending."""
+@inline function _notify_wake!(io::UringIO)
+    Threads.atomic_add!(io.active_wakers, 1)
+    try
+        if !io.wake_closed[]
+            if Threads.atomic_xchg!(io.wake_pending, true) == false
+                wake_engine!(io.engine)
+            end
+        end
+    finally
+        Threads.atomic_sub!(io.active_wakers, 1)
+    end
+    return
+end
+
+"""Queue a worker message on the bounded loop channel and wake the event loop;
+synchronous responses from the loop task itself are delivered inline.
+Returns `false` when the queue is closed."""
+function _post_uring!(io::UringIO, msg::_Outbound)::Bool
     if current_task() === io.owner_task
         _deliver_reply!(io, msg)
-        return
+        return true
     end
-    isopen(io.replies) || return
+    isopen(io.replies) || return false
     try
         put!(io.replies, msg)
     catch
+        return false
+    end
+    _notify_wake!(io)
+    return true
+end
+
+"""Stop future wake syscalls and wait until in-flight wake calls finish, so
+`close_engine!` can safely tear down the eventfd afterwards."""
+function _stop_wake!(io::UringIO)
+    io.wake_closed[] = true
+    while io.active_wakers[] != 0
+        yield()
+    end
+    return
+end
+
+"""Rearm the eventfd wake read after a wake completion (or a failed attempt)."""
+@inline function _rearm_wake!(io::UringIO)
+    if !io.wake_armed && !io.wake_closed[]
+        queue_wakeup_read!(io.engine) == 0 && (io.wake_armed = true)
     end
     return
 end
@@ -453,7 +497,8 @@ function _start_uring_workers(server::Server, queue_depth::Int, nworkers::Int)
         handler = event -> _handle_event(io, event, accept_conn)
         tick = () -> _worker_tick!(io)
         drain = () -> _drain_done(io)
-        return handler, tick, drain
+        on_close = _ -> _stop_wake!(io)
+        return handler, tick, drain, on_close
     end
 
     start_backend!(backend, factory, server.config.port; running=server.runtime.running)
@@ -463,6 +508,20 @@ end
 
 @inline function _handle_event(io::UringIO, event::CompletionEvent,
                                accept_conn::Connection)
+    if event.op_type == WAKE
+        if event.result < 0
+            _log_engine_error!(io, "wake",
+                ErrorException("eventfd wake read failed: $(event.result)"))
+        end
+        io.wake_armed = false
+        # Clear before draining so a worker posting during the drain performs a
+        # fresh wake write instead of being lost in the pending flag.
+        Threads.atomic_xchg!(io.wake_pending, false)
+        _drain_replies!(io)
+        _rearm_wake!(io)
+        return nothing
+    end
+
     conn = Connection(event.conn)
     res = event.result
 
@@ -579,6 +638,7 @@ end
 
 """Reply delivery, connection draining and deadline sweep, once per tick."""
 function _worker_tick!(io::UringIO)
+    _rearm_wake!(io)
     _rearm_accept!(io)
     _drain_replies!(io)
     if !io.server.runtime.running[]

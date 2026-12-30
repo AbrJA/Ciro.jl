@@ -12,6 +12,7 @@ const LIB_AVAILABLE = Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
         @test ACCEPT == EventType(0)
         @test READ == EventType(1)
         @test WRITE == EventType(2)
+        @test WAKE == EventType(3)
 
         # CompletionEvent is a value type (stack-allocated)
         evt = CompletionEvent(Ptr{Cvoid}(1), Cint(42), READ)
@@ -105,6 +106,34 @@ const LIB_AVAILABLE = Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
 
             # Double close is safe
             close_engine!(engine)
+        end
+
+        @testset "Eventfd wake and rearm" begin
+            engine = init_engine(0)
+            @test engine !== nothing
+            try
+                # Initial wake read is armed and pending.
+                @test wait_completion(engine; timeout_ms=20) === nothing
+                @test wake_engine!(engine) == 0
+                ev = wait_completion(engine; timeout_ms=200)
+                @test ev !== nothing
+                @test ev.op_type == WAKE
+                @test ev.result == 8
+
+                # One-shot wake read must be rearmed explicitly.
+                @test queue_wakeup_read!(engine) == 0
+                @test submit!(engine) >= 0
+                @test wait_completion(engine; timeout_ms=20) === nothing
+                @test wake_engine!(engine) == 0
+                ev2 = wait_completion(engine; timeout_ms=200)
+                @test ev2 !== nothing && ev2.op_type == WAKE && ev2.result == 8
+
+                # Closing with an armed wake read still tears down cleanly.
+                @test queue_wakeup_read!(engine) == 0
+                @test submit!(engine) >= 0
+            finally
+                close_engine!(engine)
+            end
         end
 
         @testset "Connection management" begin

@@ -68,10 +68,16 @@ the same port via SO_REUSEPORT). The kernel distributes connections across
 engines.
 
 The `handler_factory` is called once per thread as `handler_factory(engine, tid)`
-and must return a tuple `(handler, on_tick, drain)`, where `handler` is called
-for each `CompletionEvent`, `on_tick` (may be `nothing`) is called after every
-loop iteration, and `drain` (may be `nothing`) is polled instead of exiting once
-`running[]` is false — return `true` when shutdown is complete.
+and must return a tuple `(handler, on_tick, drain)` or
+`(handler, on_tick, drain, on_close)`, where `handler` is called for each
+`CompletionEvent`, `on_tick` (may be `nothing`) is called after every loop
+iteration, `drain` (may be `nothing`) is polled instead of exiting once
+`running[]` is false — return `true` when shutdown is complete — and `on_close`
+(optional, may be `nothing`) runs before the engine is closed (on both normal
+exit and fatal error). The hook receives the engine, must not mask the original
+error, and may call `close_engine!` itself to sequence ring teardown before
+releasing buffers that pending SQEs referenced; the driver still guarantees a
+final idempotent `close_engine!`.
 
 # Example
 ```julia
@@ -110,10 +116,18 @@ function run_eventloop_threaded!(handler_factory::F, port::Integer;
     # invariant here, not just a scheduling hope.
     Threads.@threads :static for tid in 1:nthreads
         engine = nothing
+        on_close = nothing
         try
             engine = init_engine(port; host, backlog, queue_depth)
             engine === nothing && error("[Thread $tid] Failed to init io_uring engine")
-            handler, on_tick, drain = handler_factory(engine, tid)
+            hooks = handler_factory(engine, tid)
+            if length(hooks) == 4
+                handler, on_tick, drain, on_close = hooks
+            elseif length(hooks) == 3
+                handler, on_tick, drain = hooks
+            else
+                error("[Thread $tid] handler_factory must return 3 or 4 values")
+            end
             run_eventloop!(handler, engine; running, on_tick, drain)
         catch err
             lock(errlock) do
@@ -122,7 +136,24 @@ function run_eventloop_threaded!(handler_factory::F, port::Integer;
             # Stop the sibling engines; they finish their drain and exit.
             running[] = false
         finally
-            engine === nothing || close_engine!(engine)
+            if on_close !== nothing
+                try
+                    on_close(engine)
+                catch err
+                    lock(errlock) do
+                        errors[tid] === nothing && (errors[tid] = err)
+                    end
+                end
+            end
+            if engine !== nothing
+                try
+                    close_engine!(engine)
+                catch err
+                    lock(errlock) do
+                        errors[tid] === nothing && (errors[tid] = err)
+                    end
+                end
+            end
         end
     end
 

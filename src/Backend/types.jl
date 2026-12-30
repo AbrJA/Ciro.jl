@@ -1,10 +1,11 @@
-# Core Types — all concrete, trim=safe
+# Core Types — all concrete
 
-"""I/O operation type matching C enum: ACCEPT=0, READ=1, WRITE=2"""
+"""I/O operation type matching C enum: ACCEPT=0, READ=1, WRITE=2, WAKE=3"""
 @enum EventType::Cint begin
     ACCEPT = 0
     READ   = 1
     WRITE  = 2
+    WAKE   = 3
 end
 
 """

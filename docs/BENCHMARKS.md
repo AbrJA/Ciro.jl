@@ -104,6 +104,20 @@ El p50 de ~5 ms coincide con el timeout de `wait_completion(; timeout_ms=5)`;
 este probe es el que valida la mejora del wakeup (no el throughput continuo,
 que despierta el loop con I/O de red).
 
+**Después** del wakeup por `eventfd` + `IORING_OP_READ` (mismos flags):
+
+| Métrica | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|
+| reply async tras idle (ms) | 3.602 | 4.043 | 4.083 | 55.33 |
+| gap entre chunks SSE (ms), delay esperado 2 ms | 3.542 | 3.706 | — | 3.706 |
+
+En esta máquina `sleep(0.002)` mide ~3.09 ms p50 (p95 ~3.32 ms), así que el
+overhead de wake del loop bajó de ~2.1 ms a ~0.4–0.5 ms. El spike en kernel
+6.18 confirmó que `eventfd(0, EFD_NONBLOCK|EFD_CLOEXEC)` + `IORING_OP_READ`
+queda pendiente sin `-EAGAIN` espurio, sin hilos `io-wq`, y completa con
+`res=8` al escribir el worker; el rearme es explícito por SQE.
+`timeout_ms=5` se mantiene para sweeps/deadlines.
+
 ## 6. Cómo registrar cambios
 
 Toda optimización o cambio de hot path debe acompañarse de:

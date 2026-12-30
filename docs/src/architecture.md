@@ -95,10 +95,12 @@ baselines and methodology live in `docs/BENCHMARKS.md`.
   `stop_executor!` drains queued jobs with `503` but does not wait for running
   handlers, and `stream_timeout_ms` only bounds streaming responses. Enforce
   timeouts inside handlers for external calls.
-- io_uring worker→loop wakeups currently rely on the 5 ms completion-wait
-  timeout (no eventfd/poll-SQE wakeup yet), so async replies and stream chunks
-  can see up to ~5 ms extra idle latency. Early `413` drains a declared
-  `Content-Length` body before closing; chunked-body limit errors close
-  immediately.
+- Worker→loop notifications use a per-engine `eventfd(EFD_NONBLOCK|CLOEXEC)`
+  with an armed `IORING_OP_READ` (8-byte wake), a `wake_pending` coalescing
+  flag and explicit SQE rearm; `WAKE` has a dedicated completion sentinel (not
+  C_NULL, which means timeout in `wait_completion`). `timeout_ms=5` remains for
+  deadline sweeps.
+- Early `413` drains a declared `Content-Length` body before closing;
+  chunked-body limit errors close immediately.
 - The portable Sockets adapter uses `Base.wait_readnb`/`readbytes!` for its
   reusable read path and performs blocking writes without a send timeout.

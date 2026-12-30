@@ -9,15 +9,16 @@
 #include <netinet/tcp.h>
 #include <errno.h>
 #include <signal.h>
+#include <sys/eventfd.h>
 
 #define BUFFER_SIZE 65536
-#define CIRO_ABI_VERSION 1
+#define CIRO_ABI_VERSION 2
 
 /* ABI handshake checked by Backend.__init__; bump when signatures/layout
  * assumptions visible to Julia change. */
 int ciro_abi_version(void) { return CIRO_ABI_VERSION; }
 
-typedef enum { ACCEPT, READ, WRITE } op_type;
+typedef enum { ACCEPT, READ, WRITE, WAKE } op_type;
 
 typedef struct {
     op_type type;
@@ -27,9 +28,19 @@ typedef struct {
     socklen_t addr_len;
 } conn_t;
 
+/* Sentinel completion target for the eventfd wake read. Its first field has
+ * the same layout/offset as conn_t::type so get_conn_op_type reports WAKE;
+ * Julia recognizes it by op_type instead of a NULL user_data sentinel. */
+typedef struct {
+    op_type type;
+} wake_t;
+
 struct engine_state {
     struct io_uring ring;
     int server_fd;
+    int wake_fd;
+    wake_t wake;
+    uint64_t wake_buf;
 };
 
 static inline struct io_uring_sqe* get_sqe_submit_retry(struct io_uring* ring) {
@@ -113,15 +124,50 @@ int setup_server_socket(const char* host, int port, int backlog) {
     return server_fd;
 }
 
+// Queue a read on the per-engine eventfd; completing it wakes the event loop.
+// Caller submits the SQE (init_engine submits the initial read).
+// Returns 0 on success, -1 if it could not be queued.
+int queue_wakeup_read(struct engine_state* state) {
+    struct io_uring_sqe *sqe = get_sqe_submit_retry(&state->ring);
+    if (!sqe) return -1;
+    state->wake.type = WAKE;
+    io_uring_prep_read(sqe, state->wake_fd, &state->wake_buf,
+                       sizeof(state->wake_buf), 0);
+    io_uring_sqe_set_data(sqe, &state->wake);
+    return 0;
+}
+
+// Wake an engine blocked in wait_completion from any thread.
+// Non-blocking; EAGAIN means the counter is already saturated (wake pending).
+int wake_engine(struct engine_state* state) {
+    uint64_t one = 1;
+    ssize_t n;
+    do {
+        n = write(state->wake_fd, &one, sizeof(one));
+    } while (n < 0 && errno == EINTR);
+    if (n == (ssize_t)sizeof(one)) return 0;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return -1;
+}
+
 // Returns NULL on failure.
 struct engine_state* init_engine(const char* host, int port, int backlog, int queue_depth) {
     struct engine_state* state = malloc(sizeof(struct engine_state));
     if (!state) {
         return NULL;
     }
+    state->server_fd = -1;
+    state->wake_fd = -1;
+
+    state->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (state->wake_fd < 0) {
+        free(state);
+        return NULL;
+    }
 
     state->server_fd = setup_server_socket(host, port, backlog);
     if (state->server_fd < 0) {
+        close(state->wake_fd);
         free(state);
         return NULL;
     }
@@ -130,6 +176,16 @@ struct engine_state* init_engine(const char* host, int port, int backlog, int qu
     int ret = io_uring_queue_init(queue_depth, &state->ring, 0);
     if (ret < 0) {
         close(state->server_fd);
+        close(state->wake_fd);
+        free(state);
+        return NULL;
+    }
+
+    // Arm the wake read before returning so the first wait can be interrupted.
+    if (queue_wakeup_read(state) != 0 || io_uring_submit(&state->ring) < 0) {
+        io_uring_queue_exit(&state->ring);
+        close(state->server_fd);
+        close(state->wake_fd);
         free(state);
         return NULL;
     }
@@ -142,6 +198,9 @@ void cleanup_engine(struct engine_state* state) {
     io_uring_queue_exit(&state->ring);
     if (state->server_fd >= 0) {
         close(state->server_fd);
+    }
+    if (state->wake_fd >= 0) {
+        close(state->wake_fd);
     }
     free(state);
 }

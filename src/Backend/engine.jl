@@ -56,6 +56,26 @@ final CQE.
         engine.ptr, conn.ptr, data, Cint(len))
 end
 
+"""
+    queue_wakeup_read!(engine) -> Cint
+
+Queue a read on the engine's wake eventfd. Call `submit!` afterwards (except
+when rearming during event handling: the loop submits at the end of the batch).
+"""
+@inline function queue_wakeup_read!(engine::Engine)::Cint
+    ccall((:queue_wakeup_read, _LIB), Cint, (Ptr{Cvoid},), engine.ptr)
+end
+
+"""
+    wake_engine!(engine) -> Cint
+
+Wake an engine blocked in `wait_completion` from any thread by writing the
+eventfd. Non-blocking; a saturated counter (already awake) counts as success.
+"""
+@inline function wake_engine!(engine::Engine)::Cint
+    ccall((:wake_engine, _LIB), Cint, (Ptr{Cvoid},), engine.ptr)
+end
+
 # Submission & Completion
 
 """Submit all pending SQEs to the kernel. Returns number submitted."""
