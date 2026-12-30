@@ -100,54 +100,6 @@ end
     return (b1 == 0x0d && b2 == 0x0a) || (b1 == 0x2d && b2 == 0x2d)
 end
 
-function _split_quoted(s::AbstractString, delim::Char)
-    out = String[]
-    buf = IOBuffer()
-    in_quote = false
-    escaped = false
-    for c in s
-        if escaped
-            write(buf, c)
-            escaped = false
-        elseif in_quote && c == '\\'
-            write(buf, c)
-            escaped = true
-        elseif c == '"'
-            in_quote = !in_quote
-            write(buf, c)
-        elseif c == delim && !in_quote
-            push!(out, String(take!(buf)))
-        else
-            write(buf, c)
-        end
-    end
-    push!(out, String(take!(buf)))
-    return out
-end
-
-function _unquote_header_value(value::AbstractString)::String
-    s = strip(value)
-    n = ncodeunits(s)
-    (n >= 2 && @inbounds(codeunit(s, 1)) == UInt8('"') &&
-     @inbounds(codeunit(s, n)) == UInt8('"')) || return String(s)
-    n == 2 && return ""
-    inner = SubString(s, nextind(s, firstindex(s)), prevind(s, lastindex(s)))
-    out = IOBuffer()
-    i = firstindex(inner)
-    last = lastindex(inner)
-    while i <= last
-        c = inner[i]
-        if c == '\\' && i < last
-            i = nextind(inner, i)
-            write(out, inner[i])
-        else
-            write(out, c)
-        end
-        i = nextind(inner, i)
-    end
-    return String(take!(out))
-end
-
 function _parse_part_headers(body::AbstractVector{UInt8}, start::Int, stop::Int)
     headers = Pair{String,String}[]
     start > stop && return headers
@@ -309,7 +261,7 @@ function parse_multipart(req::Request; max_parts::Int=1024,
     end
     (boundary === nothing || isempty(boundary)) &&
         throw(ArgumentError("multipart/form-data missing boundary parameter"))
-    return parse_multipart(boundary, raw_body(req);
+    return parse_multipart(boundary, req.body;
                            max_parts=max_parts, max_part_size=max_part_size)
 end
 

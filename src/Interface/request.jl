@@ -196,14 +196,65 @@ function percent_decode(s::AbstractString; plus::Bool=false)::String
     return String(take!(io))
 end
 
+# Split a header value on `delim` outside quoted strings; quotes and escapes are
+# preserved so callers can unquote each piece with `_unquote_header_value`.
+function _split_quoted(s::AbstractString, delim::Char)
+    out = String[]
+    buf = IOBuffer()
+    in_quote = false
+    escaped = false
+    for c in s
+        if escaped
+            write(buf, c)
+            escaped = false
+        elseif in_quote && c == '\\'
+            write(buf, c)
+            escaped = true
+        elseif c == '"'
+            in_quote = !in_quote
+            write(buf, c)
+        elseif c == delim && !in_quote
+            push!(out, String(take!(buf)))
+        else
+            write(buf, c)
+        end
+    end
+    push!(out, String(take!(buf)))
+    return out
+end
+
+function _unquote_header_value(value::AbstractString)::String
+    s = strip(value)
+    n = ncodeunits(s)
+    (n >= 2 && @inbounds(codeunit(s, 1)) == UInt8('"') &&
+     @inbounds(codeunit(s, n)) == UInt8('"')) || return String(s)
+    n == 2 && return ""
+    inner = SubString(s, nextind(s, firstindex(s)), prevind(s, lastindex(s)))
+    out = IOBuffer()
+    i = firstindex(inner)
+    last = lastindex(inner)
+    while i <= last
+        c = inner[i]
+        if c == '\\' && i < last
+            i = nextind(inner, i)
+            write(out, inner[i])
+        else
+            write(out, c)
+        end
+        i = nextind(inner, i)
+    end
+    return String(take!(out))
+end
+
 """
     parse_content_type(value) -> (media_type::String, params::Vector{Pair{String,String}})
 
 Parse a `Content-Type` header into its lower-cased media type and parameters.
-Quoted parameter values are unquoted.
+Parameters are split on `;` outside quoted strings; quoted parameter values are
+unquoted and unescaped.
 """
 function parse_content_type(value::AbstractString)
-    parts = split(String(value), ';')
+    parts = _split_quoted(String(value), ';')
     media = lowercase(strip(parts[1]))
     params = Pair{String,String}[]
     for i in 2:length(parts)
@@ -211,10 +262,7 @@ function parse_content_type(value::AbstractString)
         isempty(token) && continue
         kv = split(token, '='; limit=2)
         key = lowercase(strip(kv[1]))
-        val = length(kv) == 2 ? String(strip(kv[2])) : ""
-        if length(val) >= 2 && first(val) == '"' && last(val) == '"'
-            val = val[2:end-1]
-        end
+        val = length(kv) == 2 ? _unquote_header_value(kv[2]) : ""
         push!(params, String(key) => val)
     end
     return (String(media), params)
@@ -223,7 +271,22 @@ end
 """Parse an `application/x-www-form-urlencoded` body into decoded pairs."""
 @inline parse_urlencoded(body::AbstractString) = query_pairs(body)
 @inline parse_urlencoded(body::AbstractVector{UInt8}) = query_pairs(String(copy(body)))
-@inline parse_urlencoded(ctx::RequestContext) = parse_urlencoded(raw_body(ctx))
+@inline parse_urlencoded(ctx::RequestContext) = parse_urlencoded(ctx.request.body)
+
+function _unquote_cookie_value(value::AbstractString)::String
+    s = strip(value)
+    n = ncodeunits(s)
+    if n >= 2 && @inbounds(codeunit(s, 1)) == UInt8('"') &&
+       @inbounds(codeunit(s, n)) == UInt8('"')
+        n == 2 && return ""
+        out = Vector{UInt8}(undef, n - 2)
+        @inbounds for i in 1:(n - 2)
+            out[i] = codeunit(s, i + 1)
+        end
+        return String(out)
+    end
+    return String(s)
+end
 
 """Parse all `Cookie` request headers into `name => value` pairs."""
 function cookies(req::Request)::Vector{Pair{String,String}}
@@ -236,8 +299,8 @@ function cookies(req::Request)::Vector{Pair{String,String}}
             kv = split(token, '='; limit=2)
             name = strip(kv[1])
             isempty(name) && continue
-            value = length(kv) == 2 ? strip(kv[2]) : ""
-            push!(out, String(name) => String(value))
+            value = length(kv) == 2 ? _unquote_cookie_value(kv[2]) : ""
+            push!(out, String(name) => value)
         end
     end
     return out
@@ -259,11 +322,41 @@ cookie(req::PicoHTTPParser.Request, name::AbstractString, default::String="") =
 cookie(ctx::RequestContext, name::AbstractString, default::String="") =
     cookie(ctx.request, name, default)
 
+@inline function _valid_cookie_name(name::AbstractString)::Bool
+    isempty(name) && return false
+    @inbounds for i in 1:ncodeunits(name)
+        _is_token_byte(codeunit(name, i)) || return false
+    end
+    return true
+end
+
+@inline function _valid_cookie_value(value::AbstractString)::Bool
+    @inbounds for i in 1:ncodeunits(value)
+        b = codeunit(value, i)
+        ok = (0x21 <= b <= 0x7e) && b != 0x22 && b != 0x2c &&
+             b != 0x3b && b != 0x5c
+        ok || return false
+    end
+    return true
+end
+
+@inline function _valid_cookie_attr(value::AbstractString)::Bool
+    @inbounds for i in 1:ncodeunits(value)
+        b = codeunit(value, i)
+        (b == 0x20 || (0x21 <= b <= 0x3a) || (0x3c <= b <= 0x7e)) || return false
+    end
+    return true
+end
+
 """
     with_cookie(response, name, value; path="/", domain=nothing, max_age=nothing,
                 secure=false, http_only=false, same_site=nothing)
 
-Return a new `Response` with a `Set-Cookie` header appended.
+Return a new `Response` with a `Set-Cookie` header appended. `name` must be an
+HTTP token and `value` must contain only RFC 6265 cookie-octets (no control
+characters, whitespace, quotes, commas, semicolons or backslashes). Attribute
+values (`path`, `domain`, `same_site`) must not contain `;` or control
+characters. Invalid inputs throw `ArgumentError`.
 """
 function with_cookie(response::Response, name::AbstractString, value::AbstractString;
                      path::Union{Nothing,AbstractString}="/",
@@ -272,6 +365,19 @@ function with_cookie(response::Response, name::AbstractString, value::AbstractSt
                      secure::Bool=false,
                      http_only::Bool=false,
                      same_site::Union{Nothing,AbstractString}=nothing)
+    _valid_cookie_name(name) ||
+        throw(ArgumentError("invalid cookie name: $(repr(name))"))
+    _valid_cookie_value(value) ||
+        throw(ArgumentError("invalid cookie value for $(repr(name)): control characters, whitespace, quotes, commas, semicolons and backslashes are not allowed"))
+    if path !== nothing && !_valid_cookie_attr(path)
+        throw(ArgumentError("invalid cookie path: $(repr(path))"))
+    end
+    if domain !== nothing && !_valid_cookie_attr(domain)
+        throw(ArgumentError("invalid cookie domain: $(repr(domain))"))
+    end
+    if same_site !== nothing && !_valid_cookie_attr(same_site)
+        throw(ArgumentError("invalid cookie SameSite attribute: $(repr(same_site))"))
+    end
     buf = IOBuffer()
     print(buf, name, "=", value)
     path === nothing || print(buf, "; Path=", path)

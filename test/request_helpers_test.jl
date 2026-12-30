@@ -47,6 +47,27 @@ using Ciro
         media, params = parse_content_type("")
         @test media == ""
         @test isempty(params)
+
+        # Semicolons inside quoted parameter values do not split parameters.
+        media, params = parse_content_type(
+            "application/json; profile=\"a;b\"; charset=\"utf-8\"")
+        @test media == "application/json"
+        @test params == ["profile" => "a;b", "charset" => "utf-8"]
+
+        # Quoted strings unescape backslash escapes.
+        media, params = parse_content_type("text/plain; note=\"a\\\"b\"")
+        @test media == "text/plain"
+        @test params == ["note" => "a\"b"]
+
+        media, params = parse_content_type("multipart/form-data; boundary=\"\"")
+        @test params == ["boundary" => ""]
+
+        media, params = parse_content_type(" application/json ; charset = utf-8 ")
+        @test media == "application/json"
+        @test params == ["charset" => "utf-8"]
+
+        media, params = parse_content_type("text/plain; flag")
+        @test params == ["flag" => ""]
     end
 
     @testset "parse_urlencoded" begin
@@ -89,6 +110,22 @@ using Ciro
         @test length([p for p in resp2.headers if p.first == "Set-Cookie"]) == 2
         @test_throws ArgumentError with_cookie(text("ok"), "bad", "v\r\nX: y")
         @test header(with_cookie(text("ok"), "k", "v"; path=nothing), "Set-Cookie") == "k=v"
+
+        # DQUOTE-wrapped cookie values are unquoted when parsing.
+        quoted = Request("GET", "/"; headers=["Cookie" => "q=\"v\"; empty=\"\"; plain=x"])
+        @test cookies(quoted) == ["q" => "v", "empty" => "", "plain" => "x"]
+
+        # Invalid Set-Cookie names/values/attributes are rejected instead of
+        # injecting extra attributes or malformed headers.
+        for (cname, cval) in (("", "v"), ("bad name", "v"), ("a;b", "v"),
+                              ("ok", "a;b"), ("ok", "a b"), ("ok", "a,b"),
+                              ("ok", "a\"b"), ("ok", "a\\b"), ("ok", "a\nb"))
+            @test_throws ArgumentError with_cookie(text("ok"), cname, cval)
+        end
+        @test_throws ArgumentError with_cookie(text("ok"), "k", "v"; path="/a;b")
+        @test_throws ArgumentError with_cookie(text("ok"), "k", "v"; domain="a;b")
+        @test_throws ArgumentError with_cookie(text("ok"), "k", "v"; same_site="Lax;HttpOnly")
+        @test header(with_cookie(text("ok"), "k", "a-b_c.d~e"), "Set-Cookie") == "k=a-b_c.d~e; Path=/"
     end
 
     @testset "Multipart parsing" begin
