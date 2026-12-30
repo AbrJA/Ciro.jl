@@ -3,6 +3,38 @@ using Ciro
 using Ciro.Runtime: dispatch, dispatch_async
 using Ciro.HTTP: HTTPConn, _build_request, parse_request_head!, head_length
 using PicoHTTPParser
+using Sockets
+
+_world_age_handler_sync(ctx) = text("v1")
+_world_age_handler_async(ctx) = text("v1")
+
+function _world_age_wait_ready(port::Int; timeout::Float64=10.0)
+    deadline = time() + timeout
+    while time() < deadline
+        try
+            sock = Sockets.connect(Sockets.IPv4("127.0.0.1"), port)
+            close(sock)
+            return
+        catch
+            sleep(0.05)
+        end
+    end
+    error("world-age test server not ready on $port")
+end
+
+function _world_age_request(port::Int)
+    sock = Sockets.connect(Sockets.IPv4("127.0.0.1"), port)
+    try
+        write(sock, "GET /world HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        flush(sock)
+        head = String(readuntil(sock, "\r\n\r\n"))
+        m = match(r"(?i)content-length:\s*(\d+)", head)
+        n = m === nothing ? 0 : parse(Int, m.captures[1])
+        return n > 0 ? String(read(sock, n)) : ""
+    finally
+        close(sock)
+    end
+end
 
 struct ThrowingCatcher <: AbstractCatcher end
 Ciro.Interface.intercept(::ThrowingCatcher, err, req) = error("catcher down")
@@ -155,6 +187,10 @@ Ciro.Interface.intercept(::ThrowingCatcher, err, req) = error("catcher down")
         get!(router, "/num", _ -> 42)
         get!(router, "/users/:id::Int", ctx -> text("id=$(param(ctx, Int, :id))"))
         get!(router, "/boom", _ -> error("handler exploded"))
+        gate = Channel{Nothing}(1)
+        entered = Channel{Nothing}(1)
+        post!(router, "/hold", ctx -> (put!(entered, nothing); take!(gate);
+                                       text(String(ctx.request.body))))
 
         ex = AsyncExecutor(worker_threads=2, max_pending=8)
         start_executor!(ex)
@@ -200,10 +236,6 @@ Ciro.Interface.intercept(::ThrowingCatcher, err, req) = error("catcher down")
 
             # copy-on-escape: the worker sees owned bytes even if the source
             # buffer is mutated after the handler started.
-            gate = Channel{Nothing}(1)
-            entered = Channel{Nothing}(1)
-            post!(router, "/hold", ctx -> (put!(entered, nothing); take!(gate);
-                                           text(String(ctx.request.body))))
             buf = Vector{UInt8}("hello")
             req = Ciro.Interface.Request("POST", "/hold", "/hold", "",
                                          Pair{String,String}[], view(buf, 1:5), UInt8(1))
@@ -406,5 +438,47 @@ Ciro.Interface.intercept(::ThrowingCatcher, err, req) = error("catcher down")
         get!(router, "/x", _ -> text("x"))
         resp = dispatch(router, AsyncExecutor(), DefaultCatcher(), Request("GET", "/x"))
         @test resp.status == 500
+    end
+
+    @testset "World age is pinned at start! (restart picks up redefinitions)" begin
+        base_port = 23000 + (getpid() % 1000)
+        cases = ((:_world_age_handler_sync, () -> SyncExecutor()),
+                 (:_world_age_handler_async,
+                  () -> AsyncExecutor(worker_threads=1, max_pending=8)))
+        for (i, (handler_name, make_executor)) in enumerate(cases)
+            handler = getfield(Main, handler_name)
+            port1 = base_port + 2 * i
+            port2 = port1 + 1
+            router = Trie()
+            get!(router, "/world", handler)
+            server = Server(; router, port=port1, host="127.0.0.1",
+                            backend=:sockets, executor=make_executor())
+            task = Threads.@spawn start!(server; nworkers=1)
+            try
+                _world_age_wait_ready(port1)
+                @test _world_age_request(port1) == "v1"
+
+                @eval $handler_name(ctx) = text("v2")
+                # A running server stays in the world age captured at start!.
+                @test _world_age_request(port1) == "v1"
+            finally
+                stop!(server)
+                timedwait(() -> istaskdone(task), 10.0) == :ok ||
+                    error("server did not stop")
+            end
+
+            # A fresh start after redefinition sees the new method.
+            server2 = Server(; router, port=port2, host="127.0.0.1",
+                             backend=:sockets, executor=make_executor())
+            task2 = Threads.@spawn start!(server2; nworkers=1)
+            try
+                _world_age_wait_ready(port2)
+                @test _world_age_request(port2) == "v2"
+            finally
+                stop!(server2)
+                timedwait(() -> istaskdone(task2), 10.0) == :ok ||
+                    error("restarted server did not stop")
+            end
+        end
     end
 end
