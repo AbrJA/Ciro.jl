@@ -1,6 +1,18 @@
 using Test
 using Ciro
 
+mutable struct CountingWriter <: IO
+    inner :: IOBuffer
+    calls :: Int
+end
+
+CountingWriter() = CountingWriter(IOBuffer(), 0)
+
+function Base.unsafe_write(w::CountingWriter, p::Ptr{UInt8}, n::UInt)
+    w.calls += 1
+    return Base.unsafe_write(w.inner, p, n)
+end
+
 @testset "Telemetry" begin
 
     @testset "NullTelemetry is inert" begin
@@ -84,6 +96,18 @@ using Ciro
                  end for _ in 1:4]
         foreach(wait, tasks)
         @test count(==('\n'), String(take!(buf))) == 200
+    end
+
+    @testset "AccessLog writes each line in one call" begin
+        out = CountingWriter()
+        log = AccessLog(out)
+        for i in 1:10
+            telemetry_response!(log, Methods.POST, "/item/$i", 201, i, 0.001)
+        end
+        @test out.calls == 10
+        text = String(take!(out.inner))
+        @test count(==('\n'), text) == 10
+        @test all(occursin("\"POST /item/$i\" 201 $i 1.0ms\n", text) for i in 1:10)
     end
 
     @testset "catcher wrapper counts and delegates" begin

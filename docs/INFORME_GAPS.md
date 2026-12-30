@@ -202,12 +202,10 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
 4. **AOT/`--trim`**: no soportado ni medido; refactor trim-safe pendiente.
 5. **Parsers auxiliares**: `parse_content_type`/cookies son split simples
    (no manejan `;`/comillas escapadas complejas); multipart es más estricto.
-6. **`AccessLog`**: línea construida con varias escrituras bajo lock (atómica
-   entre AccessLog, no single-write); buffer de línea reutilizable pendiente.
-7. **Cobertura**: falta fuzz/property testing de parser/multipart y soak de
+6. **Cobertura**: falta fuzz/property testing de parser/multipart y soak de
    horas en CI; `@inferred` guards dispersos fuera de routing; tests nativos
    corren solo en Linux (por diseño del backend).
-8. **Extras fuera de alcance 0.1.0**: TLS, HTTP/2, WebSockets, static files;
+7. **Extras fuera de alcance 0.1.0**: TLS, HTTP/2, WebSockets, static files;
    documentados como no implementados.
 
 ### Cerrado en la pasada post-auditoría (2026-12-30)
@@ -250,3 +248,6 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
   world-age/hot-reload. Microbench sync: build 257 ns/272 B, dispatch 188 ns,
   handler 38 ns, serialize 86 ns; tipar `RouteResult` queda sin justificar
   frente al costo de syscalls/io_uring y del mismo `_build_request`.
+- **`AccessLog` single-write**: la línea completa se arma en un `IOBuffer`
+  reutilizable (además del buffer de path escapado) y se emite con un solo
+  `write` bajo lock; test con IO que cuenta `unsafe_write` (1 por línea).

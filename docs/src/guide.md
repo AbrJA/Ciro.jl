@@ -246,7 +246,9 @@ Server(; router, telemetry=AccessLog(devnull)) # or any IO
 
 `AccessLog` lines contain the escaped request target, status, response bytes,
 and elapsed time (for streams, until the end of the body); quotes, backslashes
-and control/non-ASCII bytes are escaped so one response is one log line.
+and control/non-ASCII bytes are escaped so one response is one log line. Each
+line is assembled in a reusable buffer and emitted with one `write` call under
+an internal lock.
 Implement `AbstractTelemetry` (`telemetry_request!`, `telemetry_response!`,
 `telemetry_read!`, `telemetry_exception!`, `telemetry_connection!`,
 `telemetry_pending!`, `telemetry_shed!`) to report to another system. The

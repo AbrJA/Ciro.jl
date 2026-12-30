@@ -227,19 +227,22 @@ One line per response:
 
     2026-09-26T07:13:25.123 "GET /hello" 200 123 0.532ms
 
-Writes are serialized with an internal lock, so it is safe to share across
-worker threads. `bytes` is the response size; `elapsed` spans from the first
-request byte to the response (for streams: to the end of the body). The
-request target is escaped (`"`, `\\`, control/non-ASCII bytes as `\\xHH`) so
-one response always produces exactly one log line.
+Writes are serialized with an internal lock and each line is assembled in a
+reusable buffer before a single `write`, so it is safe to share across worker
+threads and regions do not interleave with every other log line on `io`.
+`bytes` is the response size; `elapsed` spans from the first request byte to
+the response (for streams: to the end of the body). The request target is
+escaped (`"`, `\\`, control/non-ASCII bytes as `\\xHH`) so one response always
+produces exactly one log line.
 """
 struct AccessLog{I <: IO} <: AbstractTelemetry
     io   :: I
     lock :: ReentrantLock
     buf  :: Vector{UInt8}
+    line :: IOBuffer
 end
 
-AccessLog(io::IO=stderr) = AccessLog(io, ReentrantLock(), UInt8[])
+AccessLog(io::IO=stderr) = AccessLog(io, ReentrantLock(), UInt8[], IOBuffer())
 
 telemetry_capture_path(::AccessLog)::Bool = true
 telemetry_active(::AccessLog)::Bool = true
@@ -248,10 +251,14 @@ function telemetry_response!(l::AccessLog, method::UInt8, path,
                              status::Int, bytes::Int, elapsed::Float64)
     lock(l.lock) do
         safe_path = _escape_log_field!(l.buf, path)
-        print(l.io, now(), " \"", Methods.to_string(method), " ")
-        write(l.io, safe_path)
-        println(l.io, "\" ", status, " ", bytes, " ",
-                round(elapsed * 1000; digits=3), "ms")
+        line = l.line
+        truncate(line, 0)
+        seekstart(line)
+        print(line, now(), " \"", Methods.to_string(method), " ")
+        write(line, safe_path)
+        print(line, "\" ", status, " ", bytes, " ",
+              round(elapsed * 1000; digits=3), "ms\n")
+        write(l.io, @view line.data[1:line.size])
     end
     return nothing
 end

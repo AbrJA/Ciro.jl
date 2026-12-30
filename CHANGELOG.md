@@ -38,7 +38,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   for user handlers/catchers across `start!`/`stop!` cycles.
 - `SocketsIO` reuses a per-connection read buffer and a sweep snapshot scratch
   (no `readavailable`/`collect` allocations in the socket loop); `AccessLog`
-  reuses a lock-protected escape buffer.
+  reuses lock-protected path and line buffers and emits each line with one
+  `write` call.
 - `ServerRuntime` pads `running` and `conn_count` onto separate cache lines;
   the global connection admission counter stays global to preserve the exact
   server-wide `max_connections` cap.
