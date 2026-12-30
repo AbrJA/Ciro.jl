@@ -25,7 +25,7 @@ time. Never call a native symbol without checking this first: `using Ciro` and
 the transport-independent pipeline must work without the backend present.
 """
 const _LIB_AVAILABLE = Ref(false)
-const _EXPECTED_ABI_VERSION = 2
+const _EXPECTED_ABI_VERSION = 1
 const _NATIVE_ABI = Ref(0)
 const _NATIVE_ERROR = Ref("")
 

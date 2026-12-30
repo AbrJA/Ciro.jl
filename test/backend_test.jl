@@ -82,10 +82,10 @@ const LIB_AVAILABLE = Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
     end
 
     @testset "Native ABI handshake" begin
+        @test Ciro.Backend._EXPECTED_ABI_VERSION == 1
         if LIB_AVAILABLE
-            @test Ciro.Backend.abi_version() == Ciro.Backend._EXPECTED_ABI_VERSION
-            @test Int(ccall((:ciro_abi_version, Ciro.Backend._LIB), Cint, ())) ==
-                  Ciro.Backend._EXPECTED_ABI_VERSION
+            @test Ciro.Backend.abi_version() == 1
+            @test Int(ccall((:ciro_abi_version, Ciro.Backend._LIB), Cint, ())) == 1
             @test isempty(Ciro.Backend.native_library_error())
         else
             @test Ciro.Backend.abi_version() == 0

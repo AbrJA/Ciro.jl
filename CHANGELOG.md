@@ -97,7 +97,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - `_validate_headers` is re-run before serializing responses, so a mutated
   mutable header vector cannot inject CRLF on the wire.
 - io_uring worker→loop wakeup: per-engine `eventfd(EFD_NONBLOCK|CLOEXEC)` with
-  an armed `IORING_OP_READ` (ABI v2), a coalescing `wake_pending` flag, a
+  an armed `IORING_OP_READ`, a coalescing `wake_pending` flag, a
   dedicated `WAKE` completion sentinel and explicit SQE rearm. Async replies
   and stream chunks no longer wait for the 5 ms completion-wait timeout when
   the loop is otherwise idle; `io_post!`/`_UringSink` centralize all outbound

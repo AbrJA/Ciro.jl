@@ -175,7 +175,7 @@ Objetivo: colas acotadas explícitas, sin data races, menos contención global.
 - [x] Tests de regresión agregados; suite 1443/1443 en 1.13.5 y 1.10.14; docs
   build OK; e2e sin regresión.
 - [x] **Fase 6 post-auditoría (2026-12-30)**: wakeup `eventfd` +
-  `IORING_OP_READ` (ABI v2) + `io_post!` centralizado; `write_timeout_ms`
+  `IORING_OP_READ` (ABI handshake v1) + `io_post!` centralizado; `write_timeout_ms`
   (default 30 s, 0 off) en ambos backends con aborto de write sockets y fix de
   deadline en handlers; hook `on_close(engine)` con orden ring-exit→free
   `conn_t`; benchmark externo `run_bench.sh` para uring/sockets/khttp.

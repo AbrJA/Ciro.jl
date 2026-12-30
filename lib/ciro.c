@@ -12,10 +12,10 @@
 #include <sys/eventfd.h>
 
 #define BUFFER_SIZE 65536
-#define CIRO_ABI_VERSION 2
+#define CIRO_ABI_VERSION 1
 
 /* ABI handshake checked by Backend.__init__; bump when signatures/layout
- * assumptions visible to Julia change. */
+ * assumptions visible to Julia change. Version 1 is the first public ABI. */
 int ciro_abi_version(void) { return CIRO_ABI_VERSION; }
 
 typedef enum { ACCEPT, READ, WRITE, WAKE } op_type;

@@ -5,8 +5,11 @@
 
 using BinaryBuilder
 
+# Native library versions are independent from Ciro.jl package releases; the
+# major tracks ABI compatibility (first public ABI = 1). Yggdrasil pins a
+# libciro-vX.Y.Z tag commit, not a Ciro.jl release tag.
 name = "Ciro"
-version = v"0.1.0"
+version = v"1.0.0"
 
 sources = [
     DirectorySource(@__DIR__; target="lib"),

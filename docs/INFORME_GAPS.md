@@ -192,7 +192,7 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
 ### Pendiente / no completamente implementado
 
 1. **JLL nativo (F1)**: bloqueado por Yggdrasil PR 16239; `build_tarballs.jl`
-   local listo. Hacer el pin actualizado después de ABI v2.
+   local listo. Hacer el pin actualizado a la ABI pública v1 (`libciro-v1.0.0`).
 2. **Tipado de `RouteResult`/router (Z3) y replies**: `handler::Any`,
    `params::Any`, `RequestContext` erase; requiere routing compilado. El
    contrato de world-age ya quedó fijado en `start!` con tests de
@@ -220,7 +220,8 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
 - **Wakeup uring (P1)**: `eventfd(EFD_NONBLOCK|EFD_CLOEXEC)` + `IORING_OP_READ`
   (spike kernel 6.18 sin `-EAGAIN`/io-wq), centinela `WAKE` propio (no NULL),
   `wake_pending` coalescing con limpieza antes del drain, rearme explícito y
-  `io_post!`/`_UringSink` para todos los mensajes worker→loop; ABI v2.
+  `io_post!`/`_UringSink` para todos los mensajes worker→loop; ABI handshake
+  v1 (renumerada antes del primer release público).
   Medición: reply async tras idle p50 5.219→3.602 ms; gap SSE 5.066→3.542 ms
   (con `sleep(2ms)` midiendo ~3.09 ms, el overhead de wake bajó de ~2.1 a
   ~0.4–0.5 ms).
