@@ -11,6 +11,10 @@ function http_on_read(io::AbstractIO, st::HTTPConn, src::Ptr{UInt8}, n::Int)
     if st.phase === :draining
         t = io_telemetry(io)
         telemetry_active(t) && telemetry_read!(t, n)
+        if st.drain_chunked
+            _drain_chunked!(io, st, src, n)
+            return
+        end
         if n >= st.drain_bytes
             st.drain_bytes = 0
             http_finalize(io, st)
@@ -165,9 +169,37 @@ function http_on_write(io::AbstractIO, st::HTTPConn, n::Int)
     return
 end
 
-"""Discard a known unread request body before closing, so an early rejection
-(413) does not reset a client that is still uploading."""
+"""Discard an unread request body before closing, so an early rejection
+(413) does not reset a client that is still uploading. `Content-Length`
+bodies are counted; chunked bodies are fed through the decoder until the
+terminal chunk (or `body_timeout_ms`)."""
 function _start_drain!(io::AbstractIO, st::HTTPConn)
+    if st.drain_chunked
+        # Early validation rejections may already have part of the chunked
+        # body buffered right after the head; feed it to the decoder first.
+        if st.rlen > st.header_len
+            n = st.rlen - st.header_len
+            resize!(st.chunkbuf, n)
+            copyto!(st.chunkbuf, 1, st.rbuf, st.header_len + 1, n)
+            result = decode_chunked!(st.decoder, st.chunkbuf)
+            if result.status !== :partial
+                resize!(st.chunkbuf, 0)
+                resize!(st.rbuf, 0)
+                st.rlen = 0
+                http_finalize(io, st)
+                return
+            end
+        end
+        st.phase = :draining
+        st.deadline = time() + _effective_body_timeout(io, st) / 1000
+        st.chunklen = 0
+        resize!(st.chunkbuf, 0)
+        resize!(st.rbuf, 0)
+        st.rlen = 0
+        st.hdr_scanned = 0
+        io_read(io, st) != 0 && http_finalize(io, st)
+        return
+    end
     buffered = max(st.rlen - st.header_len, 0)
     remaining = st.drain_bytes - buffered
     if remaining <= 0
@@ -185,6 +217,24 @@ function _start_drain!(io::AbstractIO, st::HTTPConn)
     return
 end
 
+"""Decode and discard the remaining chunked framing after an early rejection."""
+function _drain_chunked!(io::AbstractIO, st::HTTPConn, src::Ptr{UInt8}, n::Int)
+    old = length(st.chunkbuf)
+    resize!(st.chunkbuf, old + n)
+    GC.@preserve st unsafe_copyto!(pointer(st.chunkbuf, old + 1), src, n)
+    result = decode_chunked!(st.decoder, st.chunkbuf)
+    if result.status !== :partial
+        resize!(st.chunkbuf, 0)
+        http_finalize(io, st)
+        return
+    end
+    st.chunklen = 0
+    resize!(st.chunkbuf, 0)
+    st.deadline = time() + _effective_body_timeout(io, st) / 1000
+    io_read(io, st) != 0 && http_finalize(io, st)
+    return
+end
+
 """Return the connection to request handling after a response is complete."""
 function _resume_connection(io::AbstractIO, st::HTTPConn)
     st.stream_ack = nothing
@@ -193,7 +243,7 @@ function _resume_connection(io::AbstractIO, st::HTTPConn)
     st.stream_head = false
 
     if st.close_after
-        st.drain_bytes > 0 ? _start_drain!(io, st) : http_finalize(io, st)
+        (st.drain_bytes > 0 || st.drain_chunked) ? _start_drain!(io, st) : http_finalize(io, st)
         return
     elseif !io_running(io)
         http_finalize(io, st)
@@ -678,7 +728,7 @@ function _prepare_body(io::AbstractIO, st::HTTPConn)
                 # The client is waiting for 100 Continue and has not started
                 # uploading; closing after the 413 is safe and avoids holding
                 # the connection for a body that may never arrive.
-                _respond_and_close(io, st, response)
+                _respond_and_close(io, st, response; arm_drain=false)
             else
                 # The client may already be uploading: answer, then drain the
                 # declared body (bounded by body timeout) before closing.
@@ -705,7 +755,7 @@ function _prepare_body(io::AbstractIO, st::HTTPConn)
     end
     if expect !== nothing
         if !(st.http11 && _expect_100_only(expect))
-            _respond_and_close(io, st, fail(417, "Expectation Failed"))
+            _respond_and_close(io, st, fail(417, "Expectation Failed"); arm_drain=false)
             return false
         end
         if st.chunked || st.body_need > 0
@@ -784,7 +834,7 @@ function _feed_chunked!(io::AbstractIO, st::HTTPConn)
     result = decode_chunked!(st.decoder, st.chunkbuf)
 
     if result.status === :error
-        _respond_and_close(io, st, fail(400, "Bad Request"))
+        _respond_and_close(io, st, fail(400, "Bad Request"); arm_drain=false)
         return :error
     end
 
@@ -799,7 +849,18 @@ function _feed_chunked!(io::AbstractIO, st::HTTPConn)
     end
 
     if st.bodylen > _effective_max_body(io, st)
-        _respond_and_close(io, st, fail(413, "Content Too Large"))
+        st.drain_bytes = 0
+        st.drain_chunked = result.status === :partial
+        st.chunklen = 0
+        resize!(st.chunkbuf, 0)
+        if st.drain_chunked
+            # The decoder already consumed everything in rbuf; drop it so the
+            # drain does not feed the same framed body a second time.
+            resize!(st.rbuf, 0)
+            st.rlen = 0
+            st.header_len = 0
+        end
+        _respond_and_close(io, st, fail(413, "Content Too Large"); arm_drain=false)
         return :error
     end
 
@@ -939,7 +1000,45 @@ function _queue_response(io::AbstractIO, st::HTTPConn, response::Response)
     return true
 end
 
-function _respond_and_close(io::AbstractIO, st::HTTPConn, response::Response)
+"""Arm body draining for an early rejection when the parsed head still gives
+unambiguous framing (`Content-Length`, or a single valid `chunked` coding).
+Malformed/conflicting framing closes immediately instead of guessing."""
+function _arm_body_drain!(st::HTTPConn)
+    (st.drain_bytes > 0 || st.drain_chunked) && return
+    st.header_len > 0 || return
+    te_count = 0
+    te_val = nothing
+    cl_count = 0
+    for i in 1:length(st.hbuf)
+        name = header_name(st.hbuf, i, st.rbuf)
+        if hdr_key_eq_ci(name, "transfer-encoding")
+            te_count += 1
+            te_val = header_value(st.hbuf, i, st.rbuf)
+        elseif hdr_key_eq_ci(name, "content-length")
+            cl_count += 1
+        end
+    end
+    if te_count == 1 && cl_count == 0
+        if _classify_transfer_encoding(te_val::AbstractString) == 0
+            st.drain_chunked = true
+        end
+        return
+    elseif te_count == 0 && cl_count == 1
+        cl = try
+            content_length(st.hbuf, st.rbuf)
+        catch
+            nothing
+        end
+        if cl !== nothing && cl > 0
+            st.drain_bytes = cl
+        end
+    end
+    return
+end
+
+function _respond_and_close(io::AbstractIO, st::HTTPConn, response::Response;
+                            arm_drain::Bool=true)
+    arm_drain && _arm_body_drain!(st)
     st.close_after = true
     st.phase = :writing
     _queue_response(io, st, response)

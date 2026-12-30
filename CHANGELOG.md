@@ -68,6 +68,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Early `413` on an oversized `Content-Length` drains the declared body before
   closing (bounded by `body_timeout`), avoiding RST mid-upload; handler/stream
   `Connection: close` headers are honored.
+- Early rejections on chunked bodies and parsed-head `400`/`431` responses
+  drain the declared `Content-Length` or valid chunked framing (decoding and
+  discarding, including bytes already buffered) before closing, bounded by
+  `body_timeout_ms`; malformed or conflicting framing closes immediately.
 - Wildcard `GET` routes auto-generate `HEAD` like static/param routes; invalid
   route parameter types/names fail at registration; `text`/`html`/`fail`/
   `redirect` accept any `AbstractString`; SSE event/id/comment values reject
@@ -122,5 +126,5 @@ adheres to [Semantic Versioning](https://semver.org/).
 - AOT/`--trim` is not supported or tested in 0.1.0.
 - `Base.invokelatest` removal awaits a documented world-age contract and tests
   for repeated `start!`/`stop!` plus handler redefinition.
-- Chunked-body 413s still close immediately rather than draining (only
-  `Content-Length` early 413 drains).
+- Early rejections without unambiguous framing (partial oversized headers or
+  malformed `Content-Length`/`Transfer-Encoding`) close immediately.

@@ -108,8 +108,11 @@ baselines and methodology live in `docs/BENCHMARKS.md`.
   flag and explicit SQE rearm; `WAKE` has a dedicated completion sentinel (not
   C_NULL, which means timeout in `wait_completion`). `timeout_ms=5` remains for
   deadline sweeps.
-- Early `413` drains a declared `Content-Length` body before closing;
-  chunked-body limit errors close immediately.
+- Early rejections (`400`/`413`/`431`) drain unambiguous body framing before
+  closing: `Content-Length` is counted, valid chunked bodies are decoded and
+  discarded until the terminal chunk (or `body_timeout_ms`), including bytes
+  already buffered after the head. Malformed/conflicting framing closes
+  immediately.
 - The portable Sockets adapter uses `Base.wait_readnb`/`readbytes!` for its
   reusable read path. It is a single event loop, so a write blocked on a slow
   reader still occupies the loop until `write_timeout_ms` (default 30 s, 0

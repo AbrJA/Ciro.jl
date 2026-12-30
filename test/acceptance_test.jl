@@ -406,6 +406,43 @@ end
                 @test startswith(roundtrip(port, "GET /hello HTTP/1.1\r\nHost: a b\r\nConnection: close\r\n\r\n"),
                                  "HTTP/1.1 400")
 
+                # Validation rejections with known framing drain the body
+                # before closing (no RST while the client is still uploading).
+                for (hdr, body) in (
+                    ("Content-Length: 10\r\n\r\n", "0123456789"),
+                    ("Transfer-Encoding: chunked\r\n\r\n", "5\r\nhello\r\n0\r\n\r\n"),
+                )
+                    c = TestClient(port; timeout=5.0)
+                    try
+                        _send(c, "POST /echo HTTP/1.1\r\nHost: a b\r\n" * hdr)
+                        resp = read_response(c)
+                        @test startswith(resp, "HTTP/1.1 400")
+                        sleep(0.05)
+                        n, err = _try_recv(c)
+                        @test n == -1 && err == 11   # EAGAIN: open, draining
+
+                        _send(c, body)
+                        saw_eof = false
+                        reset_err = 0
+                        for _ in 1:100
+                            n, err = _try_recv(c)
+                            if n == 0
+                                saw_eof = true
+                                break
+                            elseif n == -1 && err == 11
+                                sleep(0.02)
+                            elseif n == -1
+                                reset_err = err
+                                break
+                            end
+                        end
+                        @test saw_eof
+                        @test reset_err == 0
+                    finally
+                        _close(c)
+                    end
+                end
+
                 # absolute-form request target (RFC 9112 §3.2.2)
                 r = roundtrip(port, "GET http://example.com/hello?x=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
                 @test startswith(r, "HTTP/1.1 200")
@@ -899,12 +936,112 @@ end
                         end
                     end
 
+                    @testset "early 431 drains declared body without reset" begin
+                        c = TestClient(limited_port; timeout=5.0)
+                        try
+                            _send(c, "GET / HTTP/1.1\r\nHost: x\r\n" *
+                                     "X-Big: " * "a"^1100 * "\r\nContent-Length: 5\r\n\r\n")
+                            resp = read_response(c)
+                            @test startswith(resp, "HTTP/1.1 431")
+                            n, err = _try_recv(c)
+                            @test n == -1 && err == 11   # open, draining
+
+                            _send(c, "hello")
+                            saw_eof = false
+                            reset_err = 0
+                            for _ in 1:100
+                                n, err = _try_recv(c)
+                                if n == 0
+                                    saw_eof = true
+                                    break
+                                elseif n == -1 && err == 11
+                                    sleep(0.02)
+                                elseif n == -1
+                                    reset_err = err
+                                    break
+                                end
+                            end
+                            @test saw_eof
+                            @test reset_err == 0
+                        finally
+                            _close(c)
+                        end
+                    end
+
                     @testset "413 chunked body limit" begin
                         chunk = repeat("a", 50)   # 0x32 bytes; two chunks exceed max_body_size=64
                         resp = roundtrip(limited_port,
                             "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" *
                             "32\r\n" * chunk * "\r\n32\r\n" * chunk * "\r\n0\r\n\r\n")
                         @test startswith(resp, "HTTP/1.1 413")
+                    end
+
+                    @testset "early 413 drains chunked upload without reset" begin
+                        c = TestClient(limited_port; timeout=5.0)
+                        try
+                            _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" *
+                                     "50\r\n" * repeat("a", 80))
+                            resp = read_response(c)
+                            @test startswith(resp, "HTTP/1.1 413")
+                            @test occursin("Connection: close", resp)
+
+                            # Remaining chunk framing is still pending: the
+                            # server must keep the socket open and drain instead
+                            # of closing/resetting mid-upload.
+                            sleep(0.15)
+                            n, err = _try_recv(c)
+                            @test n == -1 && err == 11   # EAGAIN: open, no data
+
+                            _send(c, "\r\n0\r\n\r\n")
+                            saw_eof = false
+                            reset_err = 0
+                            for _ in 1:100
+                                n, err = _try_recv(c)
+                                if n == 0
+                                    saw_eof = true
+                                    break
+                                elseif n == -1 && err == 11
+                                    sleep(0.02)
+                                elseif n == -1
+                                    reset_err = err
+                                    break
+                                end
+                            end
+                            @test saw_eof
+                            @test reset_err == 0   # clean EOF, not ECONNRESET
+                        finally
+                            _close(c)
+                        end
+                    end
+
+                    @testset "chunked rejection drain is bounded by body timeout" begin
+                        c = TestClient(limited_port; timeout=5.0)
+                        try
+                            _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" *
+                                     "50\r\n" * repeat("a", 80))
+                            @test startswith(read_response(c), "HTTP/1.1 413")
+
+                            # The client never finishes the chunked message:
+                            # body_timeout_ms closes the draining connection.
+                            saw_close = false
+                            reset_err = 0
+                            for _ in 1:150
+                                n, err = _try_recv(c)
+                                if n == 0
+                                    saw_close = true
+                                    break
+                                elseif n == -1 && err == 11
+                                    sleep(0.02)
+                                elseif n == -1
+                                    reset_err = err
+                                    break
+                                end
+                            end
+                            @test saw_close
+                            @test reset_err == 0
+                        finally
+                            _close(c)
+                        end
                     end
 
                     @testset "Expect: 100-continue with a final 413" begin

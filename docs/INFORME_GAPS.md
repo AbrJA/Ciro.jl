@@ -191,21 +191,18 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
 
 ### Pendiente / no completamente implementado
 
-1. **Drain de rechazos en chunked/431/400**: solo se drena `Content-Length`
-   temprano; límites excedidos durante chunked cierran de inmediato (posible
-   RST en clientes que siguen subiendo).
-2. **JLL nativo (F1)**: bloqueado por Yggdrasil PR 16239; `build_tarballs.jl`
+1. **JLL nativo (F1)**: bloqueado por Yggdrasil PR 16239; `build_tarballs.jl`
    local listo. Hacer el pin actualizado después de ABI v2.
-3. **Tipado de `RouteResult`/router y retiro de `invokelatest` (Z3/C4)**:
+2. **Tipado de `RouteResult`/router y retiro de `invokelatest` (Z3/C4)**:
    `handler::Any`, `params::Any`, `RequestContext` erase; requiere routing
    compilado y contrato de world-age con tests de redefinición/hot-reload.
-4. **AOT/`--trim`**: no soportado ni medido; refactor trim-safe pendiente.
-5. **Parsers auxiliares**: `parse_content_type`/cookies son split simples
+3. **AOT/`--trim`**: no soportado ni medido; refactor trim-safe pendiente.
+4. **Parsers auxiliares**: `parse_content_type`/cookies son split simples
    (no manejan `;`/comillas escapadas complejas); multipart es más estricto.
-6. **Cobertura**: falta fuzz/property testing de parser/multipart y soak de
+5. **Cobertura**: falta fuzz/property testing de parser/multipart y soak de
    horas en CI; `@inferred` guards dispersos fuera de routing; tests nativos
    corren solo en Linux (por diseño del backend).
-7. **Extras fuera de alcance 0.1.0**: TLS, HTTP/2, WebSockets, static files;
+6. **Extras fuera de alcance 0.1.0**: TLS, HTTP/2, WebSockets, static files;
    documentados como no implementados.
 
 ### Cerrado en la pasada post-auditoría (2026-12-30)
@@ -251,3 +248,10 @@ stack-allocated), así que se revirtió y quedó registrado como decisión.
 - **`AccessLog` single-write**: la línea completa se arma en un `IOBuffer`
   reutilizable (además del buffer de path escapado) y se emite con un solo
   `write` bajo lock; test con IO que cuenta `unsafe_write` (1 por línea).
+- **Drain de rechazos tempranos (400/413/431)**: `_arm_body_drain!` arma el
+  drain seguro desde framing del head parseado (`Content-Length` único o
+  `chunked` válido único, sin CL); `chunked` consume framing completo con el
+  decoder (incluyendo bytes ya en `rbuf`) hasta el chunk final o
+  `body_timeout_ms`, y los rechazos con framing ambiguo/malformado cierran
+  directo. Tests de EOF limpio sin RST para 431+CL, 400+CL, 400+chunked,
+  413 chunked anticipado y timeout de drain.
