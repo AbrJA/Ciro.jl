@@ -14,7 +14,7 @@ jobs:
       JULIA_NUM_THREADS: 4
       # Linux source-build jobs test the checkout library via explicit override;
       # non-Linux leaves this empty and falls back to Sockets.
-      CIRO_LIB_PATH: ${{ runner.os == 'Linux' && format('{0}/lib/ciro.so', github.workspace) || '' }}
+      CIRO_LIB_PATH: ${{ matrix.os == 'ubuntu-latest' && format('{0}/lib/ciro.so', github.workspace) || '' }}
     strategy:
       fail-fast: false
       matrix:
