@@ -1,0 +1,6 @@
+reviewers:
+  - AbrJA
+
+framework:
+  github: AbrJA/Ciro.jl
+  version: 0.1.0
