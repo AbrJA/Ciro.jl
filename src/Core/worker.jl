@@ -169,6 +169,7 @@ mutable struct UringIO{S <: Server} <: AbstractIO
     states    :: Dict{Ptr{Cvoid}, HTTPConn{Connection}}
     entries   :: Dict{Ptr{Cvoid}, ConnEntry}
     free      :: Vector{HTTPConn{Connection}}
+    scratch   :: Vector{HTTPConn{Connection}}  # snapshot scratch for sweeps/drain
     last_sweep:: Float64
     stop_time :: Float64
     replies   :: Channel{_OutboundMsg{HTTPConn{Connection}}}
@@ -200,7 +201,7 @@ function UringIO(server::S, engine::Engine; reply_capacity::Int=64) where {S <: 
     return UringIO{S}(server, engine, ConnectionPool(), BufferPool(), cfg,
                       Dict{Ptr{Cvoid}, HTTPConn{Connection}}(),
                       Dict{Ptr{Cvoid}, ConnEntry}(),
-                      HTTPConn{Connection}[], 0.0, 0.0,
+                      HTTPConn{Connection}[], HTTPConn{Connection}[], 0.0, 0.0,
                       Channel{_OutboundMsg{HTTPConn{Connection}}}(reply_capacity),
                       current_task(), false,
                       nothing, false, 0.0)
@@ -276,6 +277,7 @@ function io_close(io::UringIO, st::HTTPConn)
 end
 
 function io_release(io::UringIO, st::HTTPConn)
+    haskey(io.states, st.handle.ptr) || return
     delete!(io.states, st.handle.ptr)
     release!(io.conn_pool, st.handle)
     Threads.atomic_sub!(io.server.runtime.conn_count, 1)
@@ -327,9 +329,8 @@ function io_dispatch_async(io::UringIO, st::HTTPConn{Connection}, req::Request):
                 _enqueue_reply!(io, _Reply(st, gen, payload))
             end
         end
-        dispatch_async(io.server.router, io.server.executor, _catcher(io),
-                       req, reply, st.captures, st.route)
-        return true
+        return dispatch_async(io.server.router, io.server.executor, _catcher(io),
+                              req, reply, st.captures, st.route)
     end
     http_deliver_response(io, st, io_dispatch(io, req, st.captures, st.route))
     return false
@@ -351,6 +352,15 @@ function _enqueue_reply!(io::UringIO, msg::_Outbound)
     return
 end
 
+function _log_engine_error!(io::UringIO, where::String, err)
+    try
+        _safe_log!(io.server.logger, Error,
+             "Ciro uring $where error: $(_escape_log_field(sprint(showerror, err)))")
+    catch
+    end
+    return
+end
+
 """Deliver one worker→loop message; stale generations and retired connections
 are dropped and their stream handshake is failed so the worker wakes up."""
 function _deliver_reply!(io::UringIO, msg::_Outbound)
@@ -363,16 +373,41 @@ function _deliver_reply!(io::UringIO, msg::_Outbound)
         return
     end
 
-    if msg isa _Reply
-        http_deliver_response(io, st, msg.payload)
-    elseif msg isa _StreamBegin
-        http_stream_begin(io, st, msg.stream, msg.ack)
-    elseif msg isa _StreamChunk
-        http_stream_chunk(io, st, msg.bytes, msg.ack)
-    else
-        http_stream_end(io, st)
+    try
+        if msg isa _Reply
+            http_deliver_response(io, st, msg.payload)
+        elseif msg isa _StreamBegin
+            http_stream_begin(io, st, msg.stream, msg.ack)
+        elseif msg isa _StreamChunk
+            http_stream_chunk(io, st, msg.bytes, msg.ack)
+        else
+            http_stream_end(io, st)
+        end
+    catch err
+        _close_ack(msg)
+        _log_engine_error!(io, "reply", err)
+        if !st.retired
+            try
+                http_retire(io, st)
+            catch
+                try
+                    http_finalize(io, st)
+                catch
+                end
+            end
+        end
     end
     return
+end
+
+"""Copy live connection states into the reusable snapshot scratch (retiring a
+connection mutates `io.states`)."""
+function _uring_snapshot!(io::UringIO)
+    empty!(io.scratch)
+    for (_, st) in io.states
+        push!(io.scratch, st)
+    end
+    return io.scratch
 end
 
 function _shrink_buffers!(st::HTTPConn)
@@ -402,12 +437,12 @@ function _start_workers(server::Server, queue_depth::Int, nworkers::Int, backend
 end
 
 function _start_uring_workers(server::Server, queue_depth::Int, nworkers::Int)
-    log!(server.logger, Info, "io_uring backend with $nworkers worker(s)")
+    _safe_log!(server.logger, Info, "io_uring backend with $nworkers worker(s)")
     backend = IOUringBackend(; queue_depth, nworkers,
                              host=server.config.host, backlog=server.config.backlog)
 
     factory = function (engine, tid)
-        log!(server.logger, Info, "[Thread $tid] io_uring engine ready")
+        _safe_log!(server.logger, Info, "[Thread $tid] io_uring engine ready")
         io = UringIO(server, engine; reply_capacity=_reply_channel_capacity(server, nworkers))
         accept_conn = create_connection()
         io.accept_conn = accept_conn
@@ -432,15 +467,21 @@ end
     res = event.result
 
     if conn == accept_conn
-        if res < 0
+        try
+            if res < 0
+                io.accept_armed = false
+                io.accept_backoff_until = time() + 0.05
+                return
+            end
+            _on_accept(io, Cint(res))
+            if (event.flags & _CQE_F_MORE) == 0
+                io.accept_armed = false
+                io.accept_backoff_until = time()
+            end
+        catch err
             io.accept_armed = false
             io.accept_backoff_until = time() + 0.05
-            return
-        end
-        _on_accept(io, Cint(res))
-        if (event.flags & _CQE_F_MORE) == 0
-            io.accept_armed = false
-            io.accept_backoff_until = time()
+            _log_engine_error!(io, "accept", err)
         end
         return
     end
@@ -448,22 +489,36 @@ end
     st = get(io.states, conn.ptr, nothing)
     st === nothing && return          # completion for a dead connection
 
-    if st.retired
-        http_finalize(io, st)         # awaited completion of a retired conn
-        return
-    end
+    try
+        if st.retired
+            http_finalize(io, st)     # awaited completion of a retired conn
+            return
+        end
 
-    st.inflight = :none
+        st.inflight = :none
 
-    if res < 0
-        http_retire(io, st)
-        return
-    end
+        if res < 0
+            http_retire(io, st)
+            return
+        end
 
-    if event.op_type == READ
-        http_on_read(io, st, conn_buffer(st.handle), Int(res))
-    elseif event.op_type == WRITE
-        http_on_write(io, st, Int(res))
+        if event.op_type == READ
+            http_on_read(io, st, conn_buffer(st.handle), Int(res))
+        elseif event.op_type == WRITE
+            http_on_write(io, st, Int(res))
+        end
+    catch err
+        _log_engine_error!(io, "connection", err)
+        if !st.retired
+            try
+                http_retire(io, st)
+            catch
+                try
+                    http_finalize(io, st)
+                catch
+                end
+            end
+        end
     end
     nothing
 end
@@ -554,7 +609,7 @@ async handlers and streams are allowed to finish, everything else is retired.
 After `shutdown_timeout` even those are dropped."""
 function _drain_connections!(io::UringIO)
     forced = time() - io.stop_time > io.server.config.shutdown_timeout
-    for st in collect(values(io.states))
+    for st in _uring_snapshot!(io)
         st.retired && continue
         busy = st.inflight == :write || st.phase == :awaiting || st.phase == :streaming
         (forced || !busy) && http_retire(io, st)
@@ -588,14 +643,9 @@ function _sweep_expired!(io::UringIO)
     now - io.last_sweep < _SWEEP_INTERVAL && return
     io.last_sweep = now
 
-    expired = HTTPConn{Connection}[]
-    for (_, st) in io.states
-        http_expired(st, now) && push!(expired, st)
-    end
-
-    for st in expired
+    for st in _uring_snapshot!(io)
         st.retired && continue
-        http_retire(io, st)
+        http_expired(st, now) && http_retire(io, st)
     end
     return
 end

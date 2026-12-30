@@ -7,7 +7,7 @@ packages (HTTP servers, WebSockets, databases) can build upon.
 
 Design principles:
 - Zero-allocation hot paths (pooled connections & buffers)
-- trim=safe: no eval, no reflection, all concrete types
+- No eval/reflection; concrete types
 - Thread-per-core: one Engine per thread, no cross-thread sharing
 - Composable: event loop is a simple function users can wrap/extend
 """

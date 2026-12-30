@@ -79,7 +79,9 @@ function _start_async_executor!(ex::AsyncExecutor)
     ex.running[] && return ex
     jobs = _jobs_channel()
     ex.jobs = jobs
-    ex.pending[] = 0
+    # Do not reset `pending` here: a handler from a previous start! may still
+    # be running (stop_executor! does not await it) and will decrement it on
+    # completion; resetting would let that decrement drive the counter negative.
     ex.running[] = true
     ex.workers = [Threads.@spawn _async_worker(ex, jobs) for _ in 1:ex.nworkers]
     return ex
@@ -130,9 +132,7 @@ end
         # `Stream` is handed to the adapter, which frames chunks.
         r isa Stream ? r : (r isa Response ? r : text(string(r)))
     catch err
-        Base.invokelatest(intercept, catcher,
-                          err isa Exception ? err : ErrorException(string(err)),
-                          ctx.request)
+        Base.invokelatest(_safe_intercept, catcher, err, ctx.request)
     end
 end
 
@@ -143,12 +143,15 @@ function _async_worker(ex::AsyncExecutor, jobs::Channel)
         catch
             break
         end
-        response = _execute_job(job)
-        reply = job.reply
+        response = try
+            _execute_job(job)
+        catch
+            fail(500, "Internal Server Error")
+        end
         Threads.atomic_sub!(ex.pending, 1)
         _telemetry_pending!(ex, -1)
         try
-            Base.invokelatest(reply, response)
+            Base.invokelatest(job.reply, response)
         catch
         end
     end
@@ -174,17 +177,20 @@ function _submit_async!(ex::AsyncExecutor, catcher, handler, ctx::RequestContext
         reply(_shed_response())
         return false
     end
+    # Publish the pending gauge before the job can be taken and completed by
+    # a worker, so the worker's `-1` cannot precede this `+1`.
+    _telemetry_pending!(ex, 1)
     try
         put!(ex.jobs, AsyncJob(handler, ctx, catcher, reply))
     catch err
-        err isa InvalidStateException || rethrow()
         Threads.atomic_sub!(ex.pending, 1)
+        _telemetry_pending!(ex, -1)
+        err isa InvalidStateException || rethrow()
         Threads.atomic_add!(ex.shed, 1)
         _telemetry_shed!(ex)
         reply(_shed_response())
         return false
     end
-    _telemetry_pending!(ex, 1)
     return true
 end
 

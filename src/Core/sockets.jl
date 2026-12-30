@@ -54,7 +54,7 @@ io_running(io::SocketsIO)::Bool = io.server.runtime.running[]
 io_acquire_buffer(io::SocketsIO, st::HTTPConn) =
     io.entries[objectid(st.handle)].wbuf
 
-# The connection task is already blocked in `readavailable`; arming is a no-op.
+# The connection task waits in `wait_readnb`; arming a read is a no-op.
 function io_read(::SocketsIO, st::HTTPConn)::Int
     st.inflight = :read
     return 0
@@ -150,9 +150,15 @@ function io_dispatch_async(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket}, req::
                 end
             end
         end
-        dispatch_async(io.server.router, io.server.executor, _catcher(io),
-                       req, reply, st.captures, st.route)
-        return true
+        deferred = dispatch_async(io.server.router, io.server.executor, _catcher(io),
+                                  req, reply, st.captures, st.route)
+        if !deferred && isready(entry.reply)
+            # dispatch_async answered synchronously (early 404/405/501 or
+            # shed): deliver it now instead of leaving it for an await phase
+            # that this request will never enter.
+            _sockets_deliver(io, st, take!(entry.reply))
+        end
+        return deferred
     end
     http_deliver_response(io, st, io_dispatch(io, req, st.captures, st.route))
     return false
@@ -216,7 +222,7 @@ function _sockets_connection(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket},
         end
     catch err
         if io.server.runtime.running[]
-            log!(io.server.logger, Warn,
+            _safe_log!(io.server.logger, Warn,
                  "sockets connection error: $(sprint(showerror, err))")
         end
     finally
@@ -322,7 +328,7 @@ function _start_sockets_workers(server::Server)
         error("sockets backend failed to listen on " *
               "$(server.config.host):$(server.config.port): $e")
     end
-    log!(server.logger, Info,
+    _safe_log!(server.logger, Info,
          "sockets backend listening on $(server.config.host):$(server.config.port)")
 
     io = SocketsIO(server, listener)

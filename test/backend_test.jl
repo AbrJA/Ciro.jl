@@ -2,9 +2,9 @@ using Test
 using Ciro
 using Ciro.Backend
 
-# The Backend module requires the C library (lib/ciro.so).
-# Gate tests that call ccall behind library availability.
-const LIB_AVAILABLE = isfile(Ciro.Backend._LIB)
+# The Backend module requires the native library to be present and pass the
+# ABI handshake. Gate ccall tests on the same check the server uses.
+const LIB_AVAILABLE = Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
 
 @testset "Backend" begin
 
@@ -70,6 +70,14 @@ const LIB_AVAILABLE = isfile(Ciro.Backend._LIB)
         buf2 = acquire!(pool)
         @test buf2 === buf
         @test length(buf2) == 2048  # restored to capacity
+    end
+
+    @testset "BufferPool - oversized buffers are not retained" begin
+        pool = BufferPool(; max_size=2, buffer_capacity=64)
+        huge = acquire!(pool)
+        resize!(huge, 10_000)
+        release!(pool, huge)
+        @test isempty(pool.pool)
     end
 
     @testset "Native ABI handshake" begin

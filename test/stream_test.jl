@@ -73,6 +73,12 @@ using Ciro.Runtime: dispatch
         emit() = sender("tick"; event="tick", id="1", retry=1000)
         emit(); emit()
         @test (@allocated emit()) <= 128
+
+        # CR/LF/NUL cannot inject extra SSE fields or comments.
+        @test_throws ArgumentError sender("x"; event="a\nb")
+        @test_throws ArgumentError sender("x"; id="a\rb")
+        @test_throws ArgumentError sender("x"; event="a\0b")
+        @test_throws ArgumentError sse_comment(sender, "a\nb")
     end
 
     @testset "StreamWriter contract" begin

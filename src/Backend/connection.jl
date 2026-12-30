@@ -10,8 +10,7 @@ the package does not require the native library to be present.
 """
 function buffer_size()::Int
     if _BUFFER_SIZE[] == 0
-        _LIB_AVAILABLE[] ||
-            error("Ciro: native library not found at $_LIB. Compile with: cd lib && make")
+        _LIB_AVAILABLE[] || error(native_library_error())
         _BUFFER_SIZE[] = Int(ccall((:get_conn_buffer_size, _LIB), Cint, ()))
     end
     return _BUFFER_SIZE[]

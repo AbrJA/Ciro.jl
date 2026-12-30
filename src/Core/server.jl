@@ -58,6 +58,15 @@ function ServerConfig(;
                         stream_timeout_ms, max_connections, shutdown_timeout)
 end
 
+"""Log without letting a buggy custom logger take down serving/shutdown."""
+@inline function _safe_log!(logger::AbstractLogger, level::Severity, msg::String)
+    try
+        log!(logger, level, msg)
+    catch
+    end
+    return nothing
+end
+
 """Mutable per-process state: whether we are serving and how many connections
 are open. Shared by the workers through the `Server` object.
 
@@ -199,17 +208,17 @@ function start!(server::Server; queue_depth::Int=4096, nworkers::Int=0)
         requested = nworkers
         nworkers = _effective_nworkers(server.executor, nworkers, nthreads())
         if nworkers != requested
-            log!(server.logger, Warn,
+            _safe_log!(server.logger, Warn,
                  "async executor: reducing nworkers from $requested to $nworkers so a " *
                  "thread stays free for handlers (run Julia with more threads than workers)")
         end
     elseif nworkers > 1
-        log!(server.logger, Warn,
+        _safe_log!(server.logger, Warn,
              "sockets backend ignores nworkers=$nworkers (single accept loop)")
         nworkers = 1
     end
     start_executor!(server.executor, server.telemetry)
-    log!(server.logger, Info,
+    _safe_log!(server.logger, Info,
          "Ciro starting on $(server.config.host):$(server.config.port) (backend=:$backend)")
     try
         server.on_start === nothing || server.on_start(server)
@@ -218,7 +227,7 @@ function start!(server::Server; queue_depth::Int=4096, nworkers::Int=0)
         if e isa InterruptException
             # graceful interrupt: fall through to finally
         else
-            log!(server.logger, Error,
+            _safe_log!(server.logger, Error,
                  "Ciro server error: $(_escape_log_field(sprint(showerror, e)))")
             rethrow(e)
         end
@@ -229,18 +238,18 @@ function start!(server::Server; queue_depth::Int=4096, nworkers::Int=0)
             try
                 server.on_stop(server)
             catch err
-                log!(server.logger, Error,
+                _safe_log!(server.logger, Error,
                      "Ciro on_stop hook failed: $(_escape_log_field(sprint(showerror, err)))")
             end
         end
-        log!(server.logger, Info, "Ciro stopped")
+        _safe_log!(server.logger, Info, "Ciro stopped")
     end
 end
 
 """Request a graceful stop; `start!` drains and returns."""
 function stop!(server::Server)
     server.runtime.running[] = false
-    log!(server.logger, Info, "Ciro stop requested")
+    _safe_log!(server.logger, Info, "Ciro stop requested")
     return server
 end
 

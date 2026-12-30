@@ -171,10 +171,22 @@ end
     return buf
 end
 
+@inline function _valid_sse_field(s::AbstractString)::Bool
+    for i in 1:ncodeunits(s)
+        b = @inbounds codeunit(s, i)
+        (b == 0x00 || b == 0x0a || b == 0x0d) && return false
+    end
+    return true
+end
+
 function (s::SSESender)(data::AbstractString;
                         event::Union{Nothing,AbstractString}=nothing,
                         id::Union{Nothing,AbstractString}=nothing,
                         retry::Union{Nothing,Integer}=nothing)
+    id === nothing || _valid_sse_field(id) ||
+        throw(ArgumentError("SSE event id must not contain CR, LF or NUL"))
+    event === nothing || _valid_sse_field(event) ||
+        throw(ArgumentError("SSE event name must not contain CR, LF or NUL"))
     buf = s.buf
     empty!(buf)
     id === nothing    || (_sse_append!(buf, "id: "); _sse_append!(buf, id); _sse_append!(buf, "\n"))
@@ -246,6 +258,8 @@ Write an SSE comment line (`: text`) — useful as a keepalive so proxies and
 clients see traffic while no events are flowing.
 """
 function sse_comment(s::SSESender, text::AbstractString)
+    _valid_sse_field(text) ||
+        throw(ArgumentError("SSE comment must not contain CR, LF or NUL"))
     buf = s.buf
     empty!(buf)
     _sse_append!(buf, ": ")

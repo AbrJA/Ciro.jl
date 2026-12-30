@@ -19,6 +19,7 @@ mutable struct HTTPConn{H}
     phase       :: Symbol         # :headers | :body | :writing
     header_len  :: Int
     body_need   :: Int
+    drain_bytes :: Int          # unread request body to discard before close
     chunked     :: Bool
     close_after :: Bool
     deadline    :: Float64
@@ -45,7 +46,7 @@ HTTPConn(handle::H; max_headers::Int=64) where {H} =
     HTTPConn{H}(handle, Vector{UInt8}(undef, 0), 0, 0,
                 HeaderBuffer(max_headers), ChunkedDecoder(), Vector{UInt8}(undef, 0), 0, 0,
                 Vector{UInt8}(undef, 0), 0, Vector{UInt8}(undef, 0), 0,
-                :headers, 0, 0, false, false, 0.0, :none, false, 0,
+                :headers, 0, 0, 0, false, false, 0.0, :none, false, 0,
                 false, false, false, false, nothing,
                 Pair{Symbol,UnitRange{Int}}[], nothing,
                 UInt8(0), "", 0.0, 0, 0, false, false)
@@ -66,6 +67,7 @@ function http_reset!(st::HTTPConn)
     st.phase = :headers
     st.header_len = 0
     st.body_need = 0
+    st.drain_bytes = 0
     st.chunked = false
     st.close_after = false
     st.deadline = 0.0

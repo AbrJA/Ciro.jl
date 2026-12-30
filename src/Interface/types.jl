@@ -67,6 +67,18 @@ function intercept end
 
 export AbstractCatcher, intercept
 
+"""Run a catcher without letting a buggy catcher/logger take down the request
+pipeline: any throw or non-Response result falls back to a plain 500."""
+@inline function _safe_intercept(catcher::AbstractCatcher, err, req)::Response
+    response = try
+        intercept(catcher,
+                  err isa Exception ? err : ErrorException(string(err)), req)
+    catch
+        return fail(500, "Internal Server Error")
+    end
+    return response isa Response ? response : fail(500, "Internal Server Error")
+end
+
 # Route Result — type-stable return from route()
 
 """
@@ -175,7 +187,10 @@ function intercept(c::DefaultCatcher, err::Exception, req)
         catch
             "Ciro handler error"
         end
-        log!(logger, Error, msg)
+        try
+            log!(logger, Error, msg)
+        catch
+        end
     end
     return fail(500, "Internal Server Error")
 end

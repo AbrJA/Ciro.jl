@@ -21,6 +21,12 @@ writes flush before the engine is closed.
 The handler is responsible for interpreting events (accept → configure + read,
 read → parse + write, write → recycle or close).
 """
+@inline function _submit!(engine::Engine)::Nothing
+    status = submit!(engine)
+    status < 0 && error("Ciro: io_uring_submit failed with error $status")
+    return nothing
+end
+
 function run_eventloop!(handler::H, engine::Engine;
                         running::Threads.Atomic{Bool}=Threads.Atomic{Bool}(true),
                         batch_size::Int=64,
@@ -36,14 +42,14 @@ function run_eventloop!(handler::H, engine::Engine;
                 next === nothing && break
                 handler(next)
             end
-            submit!(engine)
+            _submit!(engine)
         end
 
         on_tick === nothing || on_tick()
 
         # `on_tick` may queue new operations (e.g. responses produced by worker
         # threads); submit them even when no completion arrived this iteration.
-        submit!(engine)
+        _submit!(engine)
 
         # Yield so the Julia scheduler can run other tasks (interrupts, GC,
         # test clients) on this thread. The 5ms wait timeout bounds latency.

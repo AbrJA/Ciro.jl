@@ -59,6 +59,13 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         resp = Response(205, ("Content-Length" => "5",), "ignored")
         @test_throws ArgumentError Ciro.Core.serialize_response!(buf, resp)
 
+        # A Response whose mutable headers were changed after construction is
+        # re-validated at serialization (prevents CRLF injection at the wire).
+        mutated = Pair{String,String}["Content-Type" => "text/plain"]
+        resp_mut = Response(200, mutated, "hi")
+        push!(mutated, "X-Bad" => "a\r\nInjected: 1")
+        @test_throws ArgumentError Ciro.Core.serialize_response!(buf, resp_mut)
+
         # Buffer auto-resize for large response
         big_body = repeat("x", 100_000)
         resp = text(big_body)
@@ -497,7 +504,7 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         @test Ciro.Core._resolve_backend(:sockets) === :sockets
         expected = Ciro.Backend.io_uring_available() ? :uring : :sockets
         @test Ciro.Core._resolve_backend(:auto) === expected
-        @test io_uring_available() === (Sys.islinux() && isfile(Ciro.Backend._LIB))
+        @test io_uring_available() === (Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[])
         if Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
             @test Ciro.Core._resolve_backend(:uring) === :uring
         else

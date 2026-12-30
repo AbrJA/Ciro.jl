@@ -3,6 +3,9 @@ using Ciro
 using Ciro.Runtime: dispatch, dispatch_async
 using PicoHTTPParser
 
+struct ThrowingCatcher <: AbstractCatcher end
+Ciro.Interface.intercept(::ThrowingCatcher, err, req) = error("catcher down")
+
 @testset "Runtime" begin
 
     @testset "Dispatch" begin
@@ -292,6 +295,67 @@ using PicoHTTPParser
         @test take!(replies2).status == 503
         @test Ciro.Runtime.pending_count(ex2) == 0
         @test Ciro.Runtime.shed_count(ex2) == 1
+    end
+
+    @testset "Catcher failures degrade to 500 without killing workers" begin
+        router = Trie()
+        get!(router, "/boom", _ -> error("boom"))
+        r = dispatch(router, SyncExecutor(), ThrowingCatcher(), Request("GET", "/boom"))
+        @test r.status == 500
+
+        ex = AsyncExecutor(worker_threads=1)
+        start_executor!(ex)
+        try
+            replies = Channel{Any}(2)
+            @test dispatch_async(router, ex, ThrowingCatcher(),
+                                 Request("GET", "/boom"), r -> put!(replies, r)) === true
+            @test timedwait(() -> isready(replies), 5.0) == :ok
+            @test take!(replies).status == 500
+            @test timedwait(() -> pending_count(ex) == 0, 5.0) == :ok
+
+            # The worker survived the catcher failure.
+            @test dispatch_async(router, ex, DefaultCatcher(),
+                                 Request("GET", "/boom"), r -> put!(replies, r)) === true
+            @test timedwait(() -> isready(replies), 5.0) == :ok
+            @test take!(replies).status == 500
+        finally
+            stop_executor!(ex)
+        end
+    end
+
+    @testset "AsyncExecutor restart while a handler is in flight" begin
+        entered = Channel{Nothing}(1)
+        gate = Channel{Nothing}(2)
+        router = Trie()
+        get!(router, "/hold", _ -> (put!(entered, nothing); take!(gate); text("held")))
+        get!(router, "/x", _ -> text("x"))
+        ex = AsyncExecutor(worker_threads=1, max_pending=4)
+        start_executor!(ex)
+        old_replies = Channel{Any}(2)
+        new_replies = Channel{Any}(2)
+        try
+            @test dispatch_async(router, ex, DefaultCatcher(),
+                                 Request("GET", "/hold"), r -> put!(old_replies, r)) === true
+            @test timedwait(() -> isready(entered), 5.0) == :ok
+            take!(entered)
+            @test pending_count(ex) == 1
+
+            stop_executor!(ex)
+            start_executor!(ex)
+            @test dispatch_async(router, ex, DefaultCatcher(),
+                                 Request("GET", "/x"), r -> put!(new_replies, r)) === true
+            @test timedwait(() -> isready(new_replies), 5.0) == :ok
+            @test take!(new_replies).status == 200
+            @test pending_count(ex) == 1   # old handler is still running
+
+            put!(gate, nothing)
+            @test timedwait(() -> isready(old_replies), 5.0) == :ok
+            @test take!(old_replies).status == 200
+            @test timedwait(() -> pending_count(ex) == 0, 5.0) == :ok
+        finally
+            put!(gate, nothing)   # unblock if an assertion failed early
+            stop_executor!(ex)
+        end
     end
 
     @testset "AsyncExecutor requires the callback path" begin

@@ -57,6 +57,7 @@ its length still frames the headers, as required for HEAD.
 function serialize_response!(buf::Vector{UInt8}, response::Response;
                              close::Bool=false, head::Bool=false,
                              keepalive::Bool=false)::Int
+    _validate_headers(response.headers)
     code = response.status
     sl = status(code)
     sl_len = sizeof(sl)

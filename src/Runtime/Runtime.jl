@@ -9,7 +9,7 @@ module Runtime
 using ..Interface
 using ..Interface: Request, RequestContext, Response, RouteResult,
                    matched, not_found, method_not_allowed, Methods, text, fail,
-                   route, route!, execute!, intercept
+                   route, route!, execute!, intercept, _safe_intercept
 import ..Interface: execute!, isasync, start_executor!, stop_executor!
 import PicoHTTPParser
 
@@ -168,9 +168,7 @@ dispatch_async(router::AbstractRouter, executor::AbstractExecutor,
             throw(ArgumentError("streaming responses require AsyncExecutor"))
         return response isa Response ? response : text(string(response))
     catch err
-        return intercept(catcher,
-                         err isa Exception ? err : ErrorException(string(err)),
-                         ctx.request)
+        return _safe_intercept(catcher, err, ctx.request)
     end
 end
 

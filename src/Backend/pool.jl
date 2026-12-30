@@ -58,8 +58,11 @@ BufferPool(; max_size::Int=256, buffer_capacity::Int=65536) =
     return Vector{UInt8}(undef, pool.capacity)
 end
 
-"""Return a buffer to the pool."""
+"""Return a buffer to the pool. Oversized buffers (grown by a large response)
+are dropped instead of being retained forever."""
 @inline function release!(pool::BufferPool, buf::Vector{UInt8})
-    length(pool.pool) < pool.max && push!(pool.pool, buf)
+    if length(pool.pool) < pool.max && length(buf) <= 4 * pool.capacity
+        push!(pool.pool, buf)
+    end
     nothing
 end

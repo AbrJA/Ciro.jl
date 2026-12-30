@@ -11,6 +11,7 @@ Returns `nothing` if initialization fails.
 """
 function init_engine(port::Integer; host::AbstractString="0.0.0.0",
                      backlog::Integer=8192, queue_depth::Integer=4096)::Union{Engine,Nothing}
+    _LIB_AVAILABLE[] || error(native_library_error())
     ptr = ccall((:init_engine, _LIB), Ptr{Cvoid}, (Cstring, Cint, Cint, Cint),
                 host, Cint(port), Cint(backlog), Cint(queue_depth))
     ptr == C_NULL && return nothing

@@ -66,7 +66,8 @@ end
 @inline function _valid_header_value(v::AbstractString)::Bool
     for i in 1:ncodeunits(v)
         b = @inbounds codeunit(v, i)
-        (b == 0x0d || b == 0x0a || b == 0x00) && return false
+        # RFC 9110 field-value: HTAB, SP, VCHAR and obs-text; no other CTLs/DEL.
+        (b == 0x09 || (0x20 <= b <= 0x7e) || b >= 0x80) || return false
     end
     return true
 end
@@ -92,7 +93,7 @@ function _validate_headers(headers)
         _valid_header_name(k) ||
             throw(ArgumentError("invalid HTTP header name: $(repr(k))"))
         _valid_header_value(v) ||
-            throw(ArgumentError("invalid HTTP header value for '$k': CR/LF/NUL are not allowed"))
+            throw(ArgumentError("invalid HTTP header value for '$k': CR/LF/NUL or control characters are not allowed"))
         if hdr_key_eq_ci(k, "Content-Length")
             cl_seen && throw(ArgumentError("multiple Content-Length headers are not allowed"))
             _parse_content_length_value(v)
@@ -115,8 +116,8 @@ const _HTML_HEADERS = ("Content-Type" => "text/html; charset=utf-8",)
 const _JSON_HEADERS = ("Content-Type" => "application/json; charset=utf-8",)
 const _PLAIN_HEADERS = ("Content-Type" => "text/plain",)
 
-text(body::String; status::Int=200) = _response(status, _TEXT_HEADERS, body)
-html(body::String; status::Int=200) = _response(status, _HTML_HEADERS, body)
+text(body::AbstractString; status::Int=200) = _response(status, _TEXT_HEADERS, body)
+html(body::AbstractString; status::Int=200) = _response(status, _HTML_HEADERS, body)
 
 """
     json(body::AbstractString; status=200)
@@ -137,8 +138,8 @@ response.
 """
 json(value, encoder; status::Int=200) = json(encoder(value); status=status)
 
-redirect(url::String; status::Int=302) = Response(status, ("Location" => url,), "")
-fail(status::Int, message::String="") = _response(status, _PLAIN_HEADERS, message)
+redirect(url::AbstractString; status::Int=302) = Response(status, ("Location" => url,), "")
+fail(status::Int, message::AbstractString="") = _response(status, _PLAIN_HEADERS, message)
 
 """
     with_header(response::Response, header::Pair) -> Response
