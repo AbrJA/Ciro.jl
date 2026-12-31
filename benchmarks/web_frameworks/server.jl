@@ -1,6 +1,6 @@
 if !isempty(PROGRAM_FILE) && abspath(PROGRAM_FILE) == @__FILE__
     using Pkg
-    Pkg.activate(@__DIR__)
+    Pkg.activate(@__DIR__; io=devnull)
 end
 
 module CiroWebFrameworks
@@ -8,6 +8,8 @@ module CiroWebFrameworks
 using Ciro
 using JSON
 using SHA
+using Ciro.HTTP: HTTPConn, parse_request_head!, head_length, _build_request
+using Ciro.Runtime: dispatch
 
 const _MAX_ID = 1_000_000
 
@@ -148,20 +150,77 @@ function build_router()
     return router
 end
 
-function build_server(; port::Int = parse(Int, get(ENV, "PORT", "3000")),
+function _warmup_call(router::Trie, method::String, target::String,
+                      headers::Vector{Pair{String,String}}, body::Vector{UInt8})
+    io = IOBuffer()
+    print(io, method, " ", target, " HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+    for (k, v) in headers
+        print(io, k, ": ", v, "\r\n")
+    end
+    isempty(body) || print(io, "Content-Length: ", length(body), "\r\n")
+    print(io, "\r\n")
+    raw = take!(io)
+    append!(raw, body)
+    st = HTTPConn(nothing)
+    append!(st.rbuf, raw)
+    st.rlen = length(raw)
+    parse_request_head!(st.hbuf, st.rbuf) === :done ||
+        error("warmup request head parse failed")
+    st.header_len = head_length(st.hbuf)
+    st.body_need = length(body)
+    req = _build_request(st)
+    dispatch(router, SyncExecutor(), DefaultCatcher(), req)
+    return nothing
+end
+
+"""Compile the six route handlers, JSON, and multipart code before listening."""
+function warmup!(router::Trie)
+    _warmup_call(router, "GET", "/", Pair{String,String}[], UInt8[])
+    _warmup_call(router, "GET", "/user/00000042", Pair{String,String}[], UInt8[])
+    _warmup_call(router, "GET", "/user/123", Pair{String,String}[], UInt8[])
+    _warmup_call(router, "POST", "/user", ["Content-Type" => "text/plain"], UInt8[])
+    _warmup_call(router, "GET", "/serialization?seed=abcdefgh",
+                 Pair{String,String}[], UInt8[])
+    _warmup_call(router, "GET", "/serialization?seed=bad",
+                 Pair{String,String}[], UInt8[])
+    items = join(("{\"id\":$i}" for i in 0:99), ",")
+    jbody = Vector{UInt8}(codeunits("{\"items\":[" * items * "]}"))
+    _warmup_call(router, "POST", "/deserialization",
+                 ["Content-Type" => "application/json"], jbody)
+    _warmup_call(router, "POST", "/deserialization",
+                 ["Content-Type" => "application/json"],
+                 Vector{UInt8}(codeunits("{")))
+    _warmup_call(router, "POST", "/deserialization",
+                 ["Content-Type" => "text/plain"], UInt8[])
+    boundary = "warmup-boundary"
+    mbody = Vector{UInt8}(codeunits(
+        "--$boundary\r\n" *
+        "Content-Disposition: form-data; name=\"file\"; filename=\"warmup.bin\"\r\n" *
+        "Content-Type: application/octet-stream\r\n\r\nx\r\n" *
+        "--$boundary--\r\n"))
+    _warmup_call(router, "POST", "/upload",
+                 ["Content-Type" => "multipart/form-data; boundary=$boundary"], mbody)
+    _warmup_call(router, "POST", "/upload",
+                 ["Content-Type" => "text/plain"], UInt8[])
+    return nothing
+end
+
+function build_server(; router::Trie = build_router(),
+                      port::Int = parse(Int, get(ENV, "PORT", "3000")),
                       host::AbstractString = "0.0.0.0",
                       backend::Symbol = :auto)
-    return Server(; router = build_router(), host = host, port = port,
-                  backend = backend)
+    return Server(; router = router, host = host, port = port, backend = backend)
 end
 
 function main()
-    server = build_server()
+    router = build_router()
+    warmup!(router)
+    server = build_server(; router = router)
     start!(server)
     return nothing
 end
 
-export build_router, build_server, main
+export build_router, build_server, warmup!, main
 
 end # module
 

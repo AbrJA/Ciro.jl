@@ -35,6 +35,15 @@ newer, `Pkg.develop` may also add a local `[sources]` entry to `Project.toml`;
 remove it before committing or copying the files to the-benchmarker (the
 checked-in `Project.toml` has no `[sources]`).
 
+`main()` warms the six route handlers, JSON, and multipart code paths before
+listening, so the first contract request does not pay Julia's JIT compile time
+and time out. Startup therefore takes several seconds after the container
+starts. The framework `config.yaml` sets
+`language.docker_run_options: "--security-opt seccomp=unconfined"` so Docker's
+default seccomp profile does not block the io_uring syscalls used by
+`Ciro_jll`; use a minimal io_uring-capable profile instead if the harness
+policy requires it.
+
 ## Submit to the-benchmarker/web-frameworks
 
 Copy `server.jl`, `Project.toml`, `deps.jl`, and `config.yaml` from this

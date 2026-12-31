@@ -28,7 +28,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   `benchmarks/web_frameworks/` (`server.jl`, `Project.toml`, `deps.jl`,
   `config.yaml`, `README.md`) and the `test/scenario_test.jl` contract suite
   covering all six routes on both `:sockets` and `:uring`; `SHA` is a test
-  extra.
+  extra. `main()` warms the route handlers, JSON, and multipart code before
+  listening so the first contract request does not time out on JIT
+  compilation, and `config.yaml` requests `--security-opt seccomp=unconfined`
+  for io_uring inside Docker.
 - `parse_content_type` splits parameters outside quoted strings and unescapes
   quoted values using shared `_split_quoted`/`_unquote_header_value` helpers.
 - `benchmarks/e2e_bench.jl`: self-contained keep-alive benchmark reporting
