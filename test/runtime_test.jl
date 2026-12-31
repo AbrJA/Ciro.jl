@@ -1,54 +1,77 @@
 using Test
 using Ciro
-using Ciro.Runtime: Application, AbstractTransport, TransportToken, FakeTransport,
-    dispatch, dispatch_async, handle, run_once!, serve!, enqueue!, response_for,
-    send_response!, close!, transport_state, start_transport!, stop_transport!
+using Ciro.Runtime: dispatch, dispatch_async
+using Ciro.HTTP: HTTPConn, _build_request, parse_request_head!, head_length
 using PicoHTTPParser
+using Sockets
+
+function _world_age_handler_sync end
+function _world_age_handler_async end
+
+function _world_age_wait_ready(port::Int; timeout::Float64=10.0)
+    deadline = time() + timeout
+    while time() < deadline
+        try
+            sock = Sockets.connect(Sockets.IPv4("127.0.0.1"), port)
+            close(sock)
+            return
+        catch
+            sleep(0.05)
+        end
+    end
+    error("world-age test server not ready on $port")
+end
+
+function _world_age_request(port::Int)
+    sock = Sockets.connect(Sockets.IPv4("127.0.0.1"), port)
+    try
+        write(sock, "GET /world HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        flush(sock)
+        head = String(readuntil(sock, "\r\n\r\n"))
+        sm = match(r"^HTTP/1\.[01] (\d{3})", head)
+        code = sm === nothing ? 0 : parse(Int, sm.captures[1])
+        m = match(r"(?i)content-length:\s*(\d+)", head)
+        n = m === nothing ? 0 : parse(Int, m.captures[1])
+        return code, n > 0 ? String(read(sock, n)) : ""
+    finally
+        close(sock)
+    end
+end
+
+struct ThrowingCatcher <: AbstractCatcher end
+Ciro.Interface.intercept(::ThrowingCatcher, err, req) = error("catcher down")
 
 @testset "Runtime" begin
-
-    @testset "Application construction" begin
-        router = Trie()
-        get!(router, "/ping", _ -> text("pong"))
-        app = Application(; router)
-        @test app.router === router
-        @test app.executor isa SyncExecutor
-        @test app.transport isa FakeTransport
-        @test !app.frozen
-        @test !app.running
-    end
 
     @testset "Dispatch" begin
         router = Trie()
         get!(router, "/ok", _ -> text("fine"))
         get!(router, "/users/:id", ctx -> text(param(ctx, :id)))
         post!(router, "/submit", _ -> text("accepted"; status=201))
-        app = Application(; router)
 
-        r1 = dispatch(app, Request("GET", "/ok"))
+        r1 = dispatch(router, SyncExecutor(), DefaultCatcher(), Request("GET", "/ok"))
         @test r1.status == 200
         @test String(r1.body) == "fine"
 
-        r2 = dispatch(app, Request("GET", "/users/7"))
+        r2 = dispatch(router, SyncExecutor(), DefaultCatcher(), Request("GET", "/users/7"))
         @test r2.status == 200
         @test String(r2.body) == "7"
 
-        r3 = dispatch(app, Request("GET", "/missing"))
+        r3 = dispatch(router, SyncExecutor(), DefaultCatcher(), Request("GET", "/missing"))
         @test r3.status == 404
 
-        r4 = dispatch(app, Request("PUT", "/ok"))
+        r4 = dispatch(router, SyncExecutor(), DefaultCatcher(), Request("PUT", "/ok"))
         @test r4.status == 405
         @test contains(header(r4, "Allow"), "GET")
 
-        r5 = dispatch(app, Request("POST", "/submit"))
+        r5 = dispatch(router, SyncExecutor(), DefaultCatcher(), Request("POST", "/submit"))
         @test r5.status == 201
     end
 
     @testset "Handler errors intercepted" begin
         router = Trie()
         get!(router, "/boom", _ -> error("internal"))
-        app = Application(; router)
-        resp = dispatch(app, Request("GET", "/boom"))
+        resp = dispatch(router, SyncExecutor(), DefaultCatcher(), Request("GET", "/boom"))
         @test resp.status == 500
         @test !contains(String(resp.body), "internal")
     end
@@ -56,8 +79,7 @@ using PicoHTTPParser
     @testset "Non-Response handler returns text" begin
         router = Trie()
         get!(router, "/num", _ -> 42)
-        app = Application(; router)
-        resp = dispatch(app, Request("GET", "/num"))
+        resp = dispatch(router, SyncExecutor(), DefaultCatcher(), Request("GET", "/num"))
         @test resp.status == 200
         @test String(resp.body) == "42"
     end
@@ -68,8 +90,8 @@ using PicoHTTPParser
             text("tagged:$(String(raw_body(ctx)))")
         router = Trie()
         post!(router, "/echo", _ -> text("raw"))
-        app = Application(; router, executor=TaggingExecutor())
-        resp = dispatch(app, Request("POST", "/echo"; body=Vector{UInt8}("hello")))
+        resp = dispatch(router, TaggingExecutor(), DefaultCatcher(),
+                        Request("POST", "/echo"; body=Vector{UInt8}("hello")))
         @test String(resp.body) == "tagged:hello"
     end
 
@@ -79,9 +101,10 @@ using PicoHTTPParser
             (method == Methods.GET && path == "/only") ?
                 RouteResult(Endpoint(_ -> text("only")), Pair{Symbol,String}[]) :
                 RouteResult()
-        app = Application(; router=SingleRouteRouter())
-        @test dispatch(app, Request("GET", "/only")).status == 200
-        @test dispatch(app, Request("GET", "/other")).status == 404
+        @test dispatch(SingleRouteRouter(), SyncExecutor(), DefaultCatcher(),
+                       Request("GET", "/only")).status == 200
+        @test dispatch(SingleRouteRouter(), SyncExecutor(), DefaultCatcher(),
+                       Request("GET", "/other")).status == 404
     end
 
     @testset "Custom routers can carry route limits" begin
@@ -105,116 +128,32 @@ using PicoHTTPParser
 
     @testset "Freeze semantics" begin
         router = Trie()
-        app = Application(; router)
         get!(router, "/before", _ -> text("ok"))
-        freeze!(app)
-        @test app.frozen
-        @test_throws ArgumentError register!(app, Methods.GET, "/after", _ -> text("late"))
-        @test freeze!(app) === app  # idempotent
+        @test freeze!(router) === router
+        @test router.frozen
+        @test_throws ArgumentError register!(router, Methods.GET, "/after", _ -> text("late"))
+        @test freeze!(router) === router  # idempotent
     end
 
-    @testset "FakeTransport" begin
-        t = FakeTransport()
-        @test transport_state(t) == :created
-
-        token = enqueue!(t, Request("GET", "/x"))
-        @test token.owner == t.owner
-        @test !isempty(t.pending)
-
+    @testset "Server stop! flag" begin
         router = Trie()
         get!(router, "/x", _ -> text("ok"))
-        app = Application(; router, transport=t)
-        @test run_once!(app)
-        resp = response_for(t, token)
-        @test resp !== nothing
-        @test resp.status == 200
-        @test !run_once!(app)
-    end
-
-    @testset "FakeTransport ownership and lifecycle" begin
-        t1 = FakeTransport()
-        t2 = FakeTransport()
-        token = enqueue!(t1, Request("GET", "/x"))
-        @test_throws ArgumentError send_response!(t2, token, text("bad"))
-        @test_throws ArgumentError close!(t2, token)
-        send_response!(t1, token, text("ok"))
-        @test_throws ArgumentError send_response!(t1, token, text("duplicate"))
-        close!(t1, token)
-        token2 = enqueue!(t1, Request("GET", "/y"))
-        close!(t1, token2)
-        @test_throws ArgumentError send_response!(t1, token2, text("late"))
-    end
-
-    @testset "run_once! skips closed tokens" begin
-        t = FakeTransport()
-        token = enqueue!(t, Request("GET", "/x"))
-        close!(t, token)
-        router = Trie()
-        get!(router, "/x", _ -> text("ok"))
-        app = Application(; router, transport=t)
-        @test run_once!(app)
-        @test response_for(t, token) === nothing
-    end
-
-    @testset "serve! drains fake transport and stops" begin
-        t = FakeTransport()
-        router = Trie()
-        get!(router, "/a", _ -> text("a"))
-        get!(router, "/b", _ -> text("b"))
-        app = Application(; router, transport=t)
-        t1 = enqueue!(t, Request("GET", "/a"))
-        t2 = enqueue!(t, Request("GET", "/b"))
-        serve!(app)
-        @test String(response_for(t, t1).body) == "a"
-        @test String(response_for(t, t2).body) == "b"
-        @test transport_state(t) == :stopped
-        @test !app.running
-        @test app.frozen
-    end
-
-    @testset "serve! freezes configuration" begin
-        t = FakeTransport()
-        router = Trie()
-        get!(router, "/fixed", _ -> text("ok"))
-        app = Application(; router, transport=t)
-        serve!(app)
-        @test_throws ArgumentError register!(app, Methods.GET, "/late", _ -> text("late"))
-    end
-
-    @testset "Duplicate response rejected" begin
-        t = FakeTransport()
-        token = enqueue!(t, Request("GET", "/x"))
-        t.state = :running
-        send_response!(t, token, text("first"))
-        @test_throws ArgumentError send_response!(t, token, text("second"))
-    end
-
-    @testset "stop! is shared by Server and Application" begin
-        router = Trie()
-        get!(router, "/x", _ -> text("ok"))
-
-        app = Application(; router)
-        @test stop!(app) === app
-        @test !app.running
-
         server = Server(; router)
         @test stop!(server) === server
         @test !server.runtime.running[]
     end
 
-    @testset "Application and Server share one pipeline" begin
+    @testset "Runtime and Server share one pipeline" begin
         router = Trie()
         get!(router, "/ok", _ -> text("fine"))
         get!(router, "/users/:id::Int", ctx -> json("{\"id\":$(param(ctx, Int, :id))}"))
         post!(router, "/only", _ -> text("posted"))
 
-        app = Application(; router)
         server = Server(; router)
-
         for (m, target) in [("GET", "/ok"), ("GET", "/users/7"), ("GET", "/missing"),
                             ("GET", "/users/abc"), ("PUT", "/ok"), ("POST", "/only")]
             req = Request(m, target)
-            a = dispatch(app, req)
+            a = dispatch(router, SyncExecutor(), DefaultCatcher(), req)
             b = Ciro.Core._dispatch(server, req)
             @test a.status == b.status
             @test String(a.body) == String(b.body)
@@ -250,6 +189,10 @@ using PicoHTTPParser
         get!(router, "/num", _ -> 42)
         get!(router, "/users/:id::Int", ctx -> text("id=$(param(ctx, Int, :id))"))
         get!(router, "/boom", _ -> error("handler exploded"))
+        gate = Channel{Nothing}(1)
+        entered = Channel{Nothing}(1)
+        post!(router, "/hold", ctx -> (put!(entered, nothing); take!(gate);
+                                       text(String(ctx.request.body))))
 
         ex = AsyncExecutor(worker_threads=2, max_pending=8)
         start_executor!(ex)
@@ -295,10 +238,6 @@ using PicoHTTPParser
 
             # copy-on-escape: the worker sees owned bytes even if the source
             # buffer is mutated after the handler started.
-            gate = Channel{Nothing}(1)
-            entered = Channel{Nothing}(1)
-            post!(router, "/hold", ctx -> (put!(entered, nothing); take!(gate);
-                                           text(String(ctx.request.body))))
             buf = Vector{UInt8}("hello")
             req = Ciro.Interface.Request("POST", "/hold", "/hold", "",
                                          Pair{String,String}[], view(buf, 1:5), UInt8(1))
@@ -393,11 +332,157 @@ using PicoHTTPParser
         @test Ciro.Runtime.shed_count(ex2) == 1
     end
 
+    @testset "Async snapshot owns parsed request views" begin
+        entered = Channel{Nothing}(1)
+        gate = Channel{Nothing}(1)
+        router = Trie()
+        post!(router, "/echo/:id", ctx -> begin
+            put!(entered, nothing)
+            take!(gate)
+            text(string(param(ctx, :id), "|", header(ctx, "Host"), "|",
+                        path(ctx), "|", String(raw_body(ctx))))
+        end)
+        raw = Vector{UInt8}(
+            "POST /echo/42?x=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\nabc")
+        st = HTTPConn(nothing)
+        append!(st.rbuf, raw)
+        st.rlen = length(raw)
+        @test parse_request_head!(st.hbuf, st.rbuf) === :done
+        st.header_len = head_length(st.hbuf)
+        st.body_need = 3
+        req = _build_request(st)
+
+        ex = AsyncExecutor(worker_threads=1)
+        start_executor!(ex)
+        replies = Channel{Any}(1)
+        try
+            @test dispatch_async(router, ex, DefaultCatcher(), req,
+                                 r -> put!(replies, r), st.captures) === true
+            @test timedwait(() -> isready(entered), 5.0) == :ok
+            take!(entered)
+            # Mutate/overwrite the connection buffer while the handler waits:
+            # the async snapshot must be unaffected.
+            fill!(st.rbuf, UInt8('X'))
+            put!(gate, nothing)
+            @test timedwait(() -> isready(replies), 5.0) == :ok
+            resp = take!(replies)
+            @test resp.status == 200
+            @test String(resp.body) == "42|example.com|/echo/42|abc"
+        finally
+            put!(gate, nothing)
+            stop_executor!(ex)
+        end
+    end
+
+    @testset "Catcher failures degrade to 500 without killing workers" begin
+        router = Trie()
+        get!(router, "/boom", _ -> error("boom"))
+        r = dispatch(router, SyncExecutor(), ThrowingCatcher(), Request("GET", "/boom"))
+        @test r.status == 500
+
+        ex = AsyncExecutor(worker_threads=1)
+        start_executor!(ex)
+        try
+            replies = Channel{Any}(2)
+            @test dispatch_async(router, ex, ThrowingCatcher(),
+                                 Request("GET", "/boom"), r -> put!(replies, r)) === true
+            @test timedwait(() -> isready(replies), 5.0) == :ok
+            @test take!(replies).status == 500
+            @test timedwait(() -> pending_count(ex) == 0, 5.0) == :ok
+
+            # The worker survived the catcher failure.
+            @test dispatch_async(router, ex, DefaultCatcher(),
+                                 Request("GET", "/boom"), r -> put!(replies, r)) === true
+            @test timedwait(() -> isready(replies), 5.0) == :ok
+            @test take!(replies).status == 500
+        finally
+            stop_executor!(ex)
+        end
+    end
+
+    @testset "AsyncExecutor restart while a handler is in flight" begin
+        entered = Channel{Nothing}(1)
+        gate = Channel{Nothing}(2)
+        router = Trie()
+        get!(router, "/hold", _ -> (put!(entered, nothing); take!(gate); text("held")))
+        get!(router, "/x", _ -> text("x"))
+        ex = AsyncExecutor(worker_threads=1, max_pending=4)
+        start_executor!(ex)
+        old_replies = Channel{Any}(2)
+        new_replies = Channel{Any}(2)
+        try
+            @test dispatch_async(router, ex, DefaultCatcher(),
+                                 Request("GET", "/hold"), r -> put!(old_replies, r)) === true
+            @test timedwait(() -> isready(entered), 5.0) == :ok
+            take!(entered)
+            @test pending_count(ex) == 1
+
+            stop_executor!(ex)
+            start_executor!(ex)
+            @test dispatch_async(router, ex, DefaultCatcher(),
+                                 Request("GET", "/x"), r -> put!(new_replies, r)) === true
+            @test timedwait(() -> isready(new_replies), 5.0) == :ok
+            @test take!(new_replies).status == 200
+            @test pending_count(ex) == 1   # old handler is still running
+
+            put!(gate, nothing)
+            @test timedwait(() -> isready(old_replies), 5.0) == :ok
+            @test take!(old_replies).status == 200
+            @test timedwait(() -> pending_count(ex) == 0, 5.0) == :ok
+        finally
+            put!(gate, nothing)   # unblock if an assertion failed early
+            stop_executor!(ex)
+        end
+    end
+
     @testset "AsyncExecutor requires the callback path" begin
         router = Trie()
         get!(router, "/x", _ -> text("x"))
-        app = Application(; router, executor=AsyncExecutor())
-        resp = dispatch(app, Request("GET", "/x"))
+        resp = dispatch(router, AsyncExecutor(), DefaultCatcher(), Request("GET", "/x"))
         @test resp.status == 500
+    end
+
+    @testset "World age is pinned at start! (new methods require restart)" begin
+        base_port = 23000 + (getpid() % 1000)
+        cases = ((:_world_age_handler_sync, () -> SyncExecutor()),
+                 (:_world_age_handler_async,
+                  () -> AsyncExecutor(worker_threads=1, max_pending=8)))
+        for (i, (handler_name, make_executor)) in enumerate(cases)
+            handler = getfield(Main, handler_name)
+            port1 = base_port + 2 * i
+            port2 = port1 + 1
+            router = Trie()
+            get!(router, "/world", handler)
+            server = Server(; router, port=port1, host="127.0.0.1",
+                            backend=:sockets, executor=make_executor())
+            task = Threads.@spawn start!(server; nworkers=1)
+            try
+                _world_age_wait_ready(port1)
+                @test _world_age_request(port1) ==
+                      (500, "Internal Server Error")
+
+                # Add the handler method after start!: the running server stays
+                # in its start world, while a fresh start sees the method.
+                @eval $handler_name(ctx) = text("v1")
+                @test _world_age_request(port1) ==
+                      (500, "Internal Server Error")
+            finally
+                stop!(server)
+                timedwait(() -> istaskdone(task), 10.0) == :ok ||
+                    error("server did not stop")
+            end
+
+            server2 = Server(; router, port=port2, host="127.0.0.1",
+                             backend=:sockets, executor=make_executor())
+            task2 = Threads.@spawn start!(server2; nworkers=1)
+            try
+                _world_age_wait_ready(port2)
+                @test _world_age_request(port2) == (200, "v1")
+            finally
+                stop!(server2)
+                timedwait(() -> istaskdone(task2), 10.0) == :ok ||
+                    error("restarted server did not stop")
+            end
+        end
     end
 end

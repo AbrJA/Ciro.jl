@@ -1,5 +1,10 @@
 # Guide
 
+See the [project README](https://github.com/AbrJA/Ciro.jl#readme) for
+requirements, installation, and a quick start. This guide covers configuration,
+routing, request/response helpers, streaming, observability, and lifecycle
+hooks.
+
 ## Configuration and Limits
 
 `Server` validates its configuration at construction, so configuration errors
@@ -20,10 +25,16 @@ server = Server(;
     body_timeout_ms   = 30_000,
     idle_timeout_ms   = 60_000,
     stream_timeout_ms = 0,            # max stream duration; 0 disables
+    write_timeout_ms  = 30_000,       # normal response write deadline; 0 disables
     max_connections   = 1024,
     shutdown_timeout  = 5.0,          # seconds
 )
 ```
+
+`write_timeout_ms` bounds ordinary (non-streaming) response writes on both
+backends: a client that stops reading is disconnected once a response write
+cannot complete in time. Streaming/SSE responses are governed only by
+`stream_timeout_ms` (0 = disabled) in 0.1.0.
 
 ### Per-route limits
 
@@ -103,10 +114,12 @@ headers(text("Hello"))             # owned Vector{Pair{String,String}}
 
 `percent_decode(s; plus=false)` decodes `%HH` escapes;
 `parse_content_type(value)` returns `(media_type, params)` with quoted values
-unquoted. `parse_multipart` validates the boundary, preserves part order and
-duplicate names, keeps binary part bodies exact, maps `filename=""` to
-`nothing`, and rejects malformed framing with `ArgumentError`. `query_params`
-returns a `Dict` (last duplicate wins) built from `query_pairs`.
+unquoted and semicolons inside quotes preserved. `parse_multipart` validates
+the boundary, preserves part order and duplicate names, keeps binary part
+bodies exact, maps `filename=""` to `nothing`, and rejects malformed framing
+with `ArgumentError`. `query_params` returns a `Dict` (last duplicate wins)
+built from `query_pairs`. `with_cookie` validates names, values, and attributes
+against RFC 6265, and `cookies` unquotes DQUOTE-wrapped values.
 
 ### JSON
 
@@ -124,6 +137,39 @@ post!(router, "/echo", ctx -> json(json_body(ctx)))
 
 Without JSON.jl, use `json("""{"ok":true}""")` directly or pass an encoder:
 `json(value, JSON.json)`.
+
+### Strict validation and media types
+
+Validation-heavy endpoints should check the media type before parsing the body
+and return `415` for unsupported types and `400` for malformed input:
+
+```julia
+using Ciro, JSON
+
+function is_json_media(media)
+    (media == "application/json" || media == "text/x-json" ||
+     media == "application/jsonrequest") && return true
+    return endswith(media, "+json")
+end
+
+post!(router, "/deserialization", ctx -> begin
+    media, _ = parse_content_type(content_type(ctx))
+    is_json_media(media) || return fail(415, "Unsupported Media Type")
+    isempty(query_pairs(ctx)) || return fail(400, "Bad Request")
+    doc = try
+        json_body(ctx)
+    catch
+        return fail(400, "Bad Request")
+    end
+    return json(doc)
+end)
+```
+
+Path parameters are raw path segments: call `percent_decode(param(ctx, :id))`
+before validating them. `parse_multipart(ctx)` validates the boundary and maps
+`filename=""` to `nothing`; select uploaded file parts explicitly. A complete
+the-benchmarker/web-frameworks v2 reference app lives in
+`benchmarks/web_frameworks/`.
 
 ### Zero-copy views and retention
 
@@ -169,14 +215,20 @@ start!(server; nworkers=2)
 
 Run Julia with more threads than event-loop workers (for example
 `julia --threads=6` for `nworkers=2` and `worker_threads=4`) so handlers can
-run in parallel.
+run in parallel. io_uring engine workers are pinned one per Julia thread, so
+`nworkers` must not exceed `Threads.nthreads()`; the default (`nworkers=0`)
+uses one engine per thread and reduces it automatically when `AsyncExecutor`
+is active.
 
 Handlers run to completion: there is no handler cancellation or per-handler
 timeout in 0.1.0. `stop_executor!` drains queued jobs with `503` but does not
 wait for running handlers, and `stream_timeout_ms` only bounds streaming
 responses. Enforce timeouts inside handlers for external calls.
-`Application`/`FakeTransport` is synchronous only (tests and embedded use); use
-`Server` for `AsyncExecutor` and streaming.
+
+Handler and catcher code runs in the world age captured at `start!`. Redefining
+a handler method while a server is running does not affect that server; call
+`stop!` and `start!` again to pick up newly defined methods. Per-request reply
+callbacks are not subject to this restriction.
 
 ### Streaming and Server-Sent Events
 
@@ -234,7 +286,9 @@ Server(; router, telemetry=AccessLog(devnull)) # or any IO
 
 `AccessLog` lines contain the escaped request target, status, response bytes,
 and elapsed time (for streams, until the end of the body); quotes, backslashes
-and control/non-ASCII bytes are escaped so one response is one log line.
+and control/non-ASCII bytes are escaped so one response is one log line. Each
+line is assembled in a reusable buffer and emitted with one `write` call under
+an internal lock.
 Implement `AbstractTelemetry` (`telemetry_request!`, `telemetry_response!`,
 `telemetry_read!`, `telemetry_exception!`, `telemetry_connection!`,
 `telemetry_pending!`, `telemetry_shed!`) to report to another system. The

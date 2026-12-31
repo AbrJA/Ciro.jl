@@ -15,6 +15,7 @@ mutable struct ConnEntry
     fd      :: Cint
     fd_open :: Bool
     pending :: Union{Nothing, PendingWrite}
+    nodelay :: Bool
 end
 
 # Async outbound messages (worker → event loop)
@@ -89,6 +90,23 @@ end
     return
 end
 
+struct _UringSink{I}
+    io :: I
+end
+
+"""Worker-side destination for outbound stream messages: a bounded Channel
+(sockets adapter / protocol tests) or the uring wake-aware sink."""
+const _PostTarget = Union{Channel,_UringSink}
+
+@inline function _post!(channel::Channel, msg::_Outbound)::Bool
+    try
+        put!(channel, msg)
+        return true
+    catch
+        return false
+    end
+end
+
 """
     _run_stream(outbound, st, gen, stream, is_head)
 
@@ -98,14 +116,10 @@ body ends or the connection is gone; the event loop fails the handshake by
 closing `ack`. `is_head` is captured on the event-loop thread so the worker
 never reads connection state cross-thread.
 """
-function _run_stream(outbound::Channel, st::S, gen::UInt64, stream::Stream,
+function _run_stream(outbound::_PostTarget, st::S, gen::UInt64, stream::Stream,
                      is_head::Bool) where {S <: HTTPConn}
     ack = Channel{Bool}(1)
-    try
-        put!(outbound, _StreamBegin(st, gen, stream, ack))
-    catch
-        return
-    end
+    _post!(outbound, _StreamBegin(st, gen, stream, ack)) || return
     started = try
         take!(ack)
     catch
@@ -116,21 +130,12 @@ function _run_stream(outbound::Channel, st::S, gen::UInt64, stream::Stream,
     if is_head
         # HEAD: the head was sent without body framing; never run the body
         # (an SSE body would otherwise run forever discarding chunks).
-        try
-            put!(outbound, _StreamEnd(st, gen))
-        catch
-        end
+        _post!(outbound, _StreamEnd(st, gen))
         return
     end
 
     send = bytes -> begin
-        ok = try
-            put!(outbound, _StreamChunk(st, gen, bytes, ack))
-            true
-        catch
-            false
-        end
-        ok || return false
+        _post!(outbound, _StreamChunk(st, gen, bytes, ack)) || return false
         return try
             take!(ack)
         catch
@@ -138,10 +143,7 @@ function _run_stream(outbound::Channel, st::S, gen::UInt64, stream::Stream,
         end
     end
     finish = () -> begin
-        try
-            put!(outbound, _StreamEnd(st, gen))
-        catch
-        end
+        _post!(outbound, _StreamEnd(st, gen))
         return nothing
     end
 
@@ -169,24 +171,47 @@ mutable struct UringIO{S <: Server} <: AbstractIO
     states    :: Dict{Ptr{Cvoid}, HTTPConn{Connection}}
     entries   :: Dict{Ptr{Cvoid}, ConnEntry}
     free      :: Vector{HTTPConn{Connection}}
+    scratch   :: Vector{HTTPConn{Connection}}  # snapshot scratch for sweeps/drain
     last_sweep:: Float64
     stop_time :: Float64
     replies   :: Channel{_OutboundMsg{HTTPConn{Connection}}}
+    owner_task :: Task
+    replies_closed :: Bool
+    wake_pending :: Threads.Atomic{Bool}
+    wake_closed  :: Threads.Atomic{Bool}
+    active_wakers:: Threads.Atomic{Int}
+    wake_armed   :: Bool
     accept_conn :: Union{Nothing, Connection}
     accept_armed :: Bool
     accept_backoff_until :: Float64
 end
 
-function UringIO(server::S, engine::Engine) where {S <: Server}
+const _IDLE_REPLY_CAPACITY = 64
+
+"""Bound on queued worker→loop messages for one engine. Async replies are
+bounded by `max_pending`; each worker can additionally hold one streaming
+response plus its terminal message. Direct synchronous replies from the loop
+thread are delivered inline and never enter the queue."""
+function _reply_channel_capacity(server::Server, nworkers::Int)::Int
+    ex = server.executor
+    ex isa AsyncExecutor || return _IDLE_REPLY_CAPACITY
+    return max(ex.max_pending + nworkers + 64, _IDLE_REPLY_CAPACITY)
+end
+
+function UringIO(server::S, engine::Engine; reply_capacity::Int=64) where {S <: Server}
+    reply_capacity > 0 || throw(ArgumentError("reply_capacity must be positive"))
     cfg = HTTPConfig(server.config.max_header_bytes, server.config.max_body_size,
                      server.config.header_timeout_ms, server.config.body_timeout_ms,
                      server.config.idle_timeout_ms, server.config.max_headers,
-                     server.config.stream_timeout_ms)
+                     server.config.stream_timeout_ms, server.config.write_timeout_ms)
     return UringIO{S}(server, engine, ConnectionPool(), BufferPool(), cfg,
                       Dict{Ptr{Cvoid}, HTTPConn{Connection}}(),
                       Dict{Ptr{Cvoid}, ConnEntry}(),
-                      HTTPConn{Connection}[], 0.0, 0.0,
-                      Channel{_OutboundMsg{HTTPConn{Connection}}}(Inf),
+                      HTTPConn{Connection}[], HTTPConn{Connection}[], 0.0, 0.0,
+                      Channel{_OutboundMsg{HTTPConn{Connection}}}(reply_capacity),
+                      current_task(), false,
+                      Threads.Atomic{Bool}(false), Threads.Atomic{Bool}(false),
+                      Threads.Atomic{Int}(0), true,
                       nothing, false, 0.0)
 end
 
@@ -207,7 +232,8 @@ end
 function io_write(io::UringIO, st::HTTPConn, buf::Vector{UInt8}, len::Int)::Int
     entry = io.entries[st.handle.ptr]
     entry.pending = PendingWrite(buf, len, 0)
-    if queue_write!(io.engine, st.handle, pointer(buf), len) != 0
+    queued = GC.@preserve buf queue_write!(io.engine, st.handle, pointer(buf), len)
+    if queued != 0
         entry.pending = nothing
         release!(io.buf_pool, buf)
         return -1
@@ -225,7 +251,10 @@ function io_on_write(io::UringIO, st::HTTPConn, n::Int)::Symbol
     sent = pw.sent + n
     if sent < pw.len
         pw.sent = sent
-        if queue_write!(io.engine, st.handle, pointer(pw.buf, sent + 1), pw.len - sent) != 0
+        buf = pw.buf
+        queued = GC.@preserve buf queue_write!(
+            io.engine, st.handle, pointer(buf, sent + 1), pw.len - sent)
+        if queued != 0
             return :error
         end
         st.inflight = :write
@@ -256,6 +285,7 @@ function io_close(io::UringIO, st::HTTPConn)
 end
 
 function io_release(io::UringIO, st::HTTPConn)
+    haskey(io.states, st.handle.ptr) || return
     delete!(io.states, st.handle.ptr)
     release!(io.conn_pool, st.handle)
     Threads.atomic_sub!(io.server.runtime.conn_count, 1)
@@ -293,8 +323,23 @@ io_telemetry(io::UringIO) = io.server.telemetry
 io_route(io::UringIO, method::UInt8, path::AbstractString, captures) =
     route!(io.server.router, method, path, captures)
 
+const _TCP_NODELAY_ON = Ref{Cint}(1)
+
+"""Enable `TCP_NODELAY` on the first keep-alive request of a connection.
+`Connection: close` one-shots never pay the per-accept `setsockopt` syscall."""
+function io_keepalive!(io::UringIO, st::HTTPConn)
+    entry = get(io.entries, st.handle.ptr, nothing)
+    entry === nothing && return
+    entry.nodelay && return
+    entry.fd >= 0 || return
+    rc = ccall(:setsockopt, Cint, (Cint, Cint, Cint, Ref{Cint}, UInt32),
+               entry.fd, Cint(6), Cint(1), _TCP_NODELAY_ON, UInt32(4))
+    rc == 0 && (entry.nodelay = true)
+    return
+end
+
 """Async handlers run away from this thread; their responses and stream chunks
-are posted to `io.replies` and delivered from `_worker_tick!`
+are posted to `io.replies` and delivered from `_worker_tick!`/the wake handler
 (generation-checked, so messages for a recycled connection are dropped)."""
 function io_dispatch_async(io::UringIO, st::HTTPConn{Connection}, req::Request)::Bool
     if isasync(io.server.executor)
@@ -302,20 +347,127 @@ function io_dispatch_async(io::UringIO, st::HTTPConn{Connection}, req::Request):
         is_head = st.stream_head
         reply = payload -> begin
             if payload isa Stream
-                _run_stream(io.replies, st, gen, payload, is_head)
+                _run_stream(_UringSink(io), st, gen, payload, is_head)
             else
+                _post_uring!(io, _Reply(st, gen, payload))
+            end
+        end
+        return dispatch_async(io.server.router, io.server.executor, _catcher(io),
+                              req, reply, st.captures, st.route)
+    end
+    http_deliver_response(io, st, io_dispatch(io, req, st.captures, st.route))
+    return false
+end
+
+@inline _post!(sink::_UringSink, msg::_Outbound)::Bool = _post_uring!(sink.io, msg)
+
+"""Wake the engine from a worker thread if a wake is not already pending."""
+@inline function _notify_wake!(io::UringIO)
+    Threads.atomic_add!(io.active_wakers, 1)
+    try
+        if !io.wake_closed[]
+            if Threads.atomic_xchg!(io.wake_pending, true) == false
+                wake_engine!(io.engine)
+            end
+        end
+    finally
+        Threads.atomic_sub!(io.active_wakers, 1)
+    end
+    return
+end
+
+"""Queue a worker message on the bounded loop channel and wake the event loop;
+synchronous responses from the loop task itself are delivered inline.
+Returns `false` when the queue is closed."""
+function _post_uring!(io::UringIO, msg::_Outbound)::Bool
+    if current_task() === io.owner_task
+        _deliver_reply!(io, msg)
+        return true
+    end
+    isopen(io.replies) || return false
+    try
+        put!(io.replies, msg)
+    catch
+        return false
+    end
+    _notify_wake!(io)
+    return true
+end
+
+"""Stop future wake syscalls and wait until in-flight wake calls finish, so
+`close_engine!` can safely tear down the eventfd afterwards."""
+function _stop_wake!(io::UringIO)
+    io.wake_closed[] = true
+    while io.active_wakers[] != 0
+        yield()
+    end
+    return
+end
+
+"""Rearm the eventfd wake read after a wake completion (or a failed attempt)."""
+@inline function _rearm_wake!(io::UringIO)
+    if !io.wake_armed && !io.wake_closed[]
+        queue_wakeup_read!(io.engine) == 0 && (io.wake_armed = true)
+    end
+    return
+end
+
+function _log_engine_error!(io::UringIO, where::String, err)
+    try
+        _safe_log!(io.server.logger, Error,
+             "Ciro uring $where error: $(_escape_log_field(sprint(showerror, err)))")
+    catch
+    end
+    return
+end
+
+"""Deliver one worker→loop message; stale generations and retired connections
+are dropped and their stream handshake is failed so the worker wakes up."""
+function _deliver_reply!(io::UringIO, msg::_Outbound)
+    st = msg.st
+    live = !st.retired &&
+           get(io.states, st.handle.ptr, nothing) === st &&
+           st.gen == msg.gen
+    if !live
+        _close_ack(msg)
+        return
+    end
+
+    try
+        if msg isa _Reply
+            http_deliver_response(io, st, msg.payload)
+        elseif msg isa _StreamBegin
+            http_stream_begin(io, st, msg.stream, msg.ack)
+        elseif msg isa _StreamChunk
+            http_stream_chunk(io, st, msg.bytes, msg.ack)
+        else
+            http_stream_end(io, st)
+        end
+    catch err
+        _close_ack(msg)
+        _log_engine_error!(io, "reply", err)
+        if !st.retired
+            try
+                http_retire(io, st)
+            catch
                 try
-                    put!(io.replies, _Reply(st, gen, payload))
+                    http_finalize(io, st)
                 catch
                 end
             end
         end
-        dispatch_async(io.server.router, io.server.executor, _catcher(io),
-                       req, reply, st.captures, st.route)
-        return true
     end
-    http_deliver_response(io, st, io_dispatch(io, req, st.captures, st.route))
-    return false
+    return
+end
+
+"""Copy live connection states into the reusable snapshot scratch (retiring a
+connection mutates `io.states`)."""
+function _uring_snapshot!(io::UringIO)
+    empty!(io.scratch)
+    for (_, st) in io.states
+        push!(io.scratch, st)
+    end
+    return io.scratch
 end
 
 function _shrink_buffers!(st::HTTPConn)
@@ -345,13 +497,13 @@ function _start_workers(server::Server, queue_depth::Int, nworkers::Int, backend
 end
 
 function _start_uring_workers(server::Server, queue_depth::Int, nworkers::Int)
-    log!(server.logger, Info, "io_uring backend with $nworkers worker(s)")
+    _safe_log!(server.logger, Info, "io_uring backend with $nworkers worker(s)")
     backend = IOUringBackend(; queue_depth, nworkers,
                              host=server.config.host, backlog=server.config.backlog)
 
     factory = function (engine, tid)
-        log!(server.logger, Info, "[Thread $tid] io_uring engine ready")
-        io = UringIO(server, engine)
+        _safe_log!(server.logger, Info, "[Thread $tid] io_uring engine ready")
+        io = UringIO(server, engine; reply_capacity=_reply_channel_capacity(server, nworkers))
         accept_conn = create_connection()
         io.accept_conn = accept_conn
         status = queue_multishot_accept!(engine, accept_conn)
@@ -360,8 +512,9 @@ function _start_uring_workers(server::Server, queue_depth::Int, nworkers::Int)
 
         handler = event -> _handle_event(io, event, accept_conn)
         tick = () -> _worker_tick!(io)
-        drain = () -> _drain_complete(io)
-        return handler, tick, drain
+        drain = () -> _drain_done(io)
+        on_close = eng -> _close_uring_io!(io, eng)
+        return handler, tick, drain, on_close
     end
 
     start_backend!(backend, factory, server.config.port; running=server.runtime.running)
@@ -371,19 +524,39 @@ end
 
 @inline function _handle_event(io::UringIO, event::CompletionEvent,
                                accept_conn::Connection)
+    if event.op_type == WAKE
+        if event.result < 0
+            _log_engine_error!(io, "wake",
+                ErrorException("eventfd wake read failed: $(event.result)"))
+        end
+        io.wake_armed = false
+        # Clear before draining so a worker posting during the drain performs a
+        # fresh wake write instead of being lost in the pending flag.
+        Threads.atomic_xchg!(io.wake_pending, false)
+        _drain_replies!(io)
+        _rearm_wake!(io)
+        return nothing
+    end
+
     conn = Connection(event.conn)
     res = event.result
 
     if conn == accept_conn
-        if res < 0
+        try
+            if res < 0
+                io.accept_armed = false
+                io.accept_backoff_until = time() + 0.05
+                return
+            end
+            _on_accept(io, Cint(res))
+            if (event.flags & _CQE_F_MORE) == 0
+                io.accept_armed = false
+                io.accept_backoff_until = time()
+            end
+        catch err
             io.accept_armed = false
             io.accept_backoff_until = time() + 0.05
-            return
-        end
-        _on_accept(io, Cint(res))
-        if (event.flags & _CQE_F_MORE) == 0
-            io.accept_armed = false
-            io.accept_backoff_until = time()
+            _log_engine_error!(io, "accept", err)
         end
         return
     end
@@ -391,22 +564,36 @@ end
     st = get(io.states, conn.ptr, nothing)
     st === nothing && return          # completion for a dead connection
 
-    if st.retired
-        http_finalize(io, st)         # awaited completion of a retired conn
-        return
-    end
+    try
+        if st.retired
+            http_finalize(io, st)     # awaited completion of a retired conn
+            return
+        end
 
-    st.inflight = :none
+        st.inflight = :none
 
-    if res < 0
-        http_retire(io, st)
-        return
-    end
+        if res < 0
+            http_retire(io, st)
+            return
+        end
 
-    if event.op_type == READ
-        http_on_read(io, st, conn_buffer(st.handle), Int(res))
-    elseif event.op_type == WRITE
-        http_on_write(io, st, Int(res))
+        if event.op_type == READ
+            http_on_read(io, st, conn_buffer(st.handle), Int(res))
+        elseif event.op_type == WRITE
+            http_on_write(io, st, Int(res))
+        end
+    catch err
+        _log_engine_error!(io, "connection", err)
+        if !st.retired
+            try
+                http_retire(io, st)
+            catch
+                try
+                    http_finalize(io, st)
+                catch
+                end
+            end
+        end
     end
     nothing
 end
@@ -453,7 +640,7 @@ function _on_accept(io::UringIO, client_fd::Cint)
     http_reset!(st)
     st.deadline = time() + io.cfg.header_timeout_ms / 1000
     io.states[c.ptr] = st
-    io.entries[c.ptr] = ConnEntry(client_fd, true, nothing)
+    io.entries[c.ptr] = ConnEntry(client_fd, true, nothing, false)
 
     if accept_and_queue_read!(io.engine, c, client_fd) != 0
         http_finalize(io, st)
@@ -467,6 +654,7 @@ end
 
 """Reply delivery, connection draining and deadline sweep, once per tick."""
 function _worker_tick!(io::UringIO)
+    _rearm_wake!(io)
     _rearm_accept!(io)
     _drain_replies!(io)
     if !io.server.runtime.running[]
@@ -482,25 +670,12 @@ event-loop thread. Messages for retired or recycled connections are dropped,
 failing their stream handshake so the worker does not block forever."""
 function _drain_replies!(io::UringIO)
     while isready(io.replies)
-        msg = take!(io.replies)
-        st = msg.st
-        live = !st.retired &&
-               get(io.states, st.handle.ptr, nothing) === st &&
-               st.gen == msg.gen
-        if !live
-            _close_ack(msg)
-            continue
+        msg = try
+            take!(io.replies)
+        catch
+            break
         end
-
-        if msg isa _Reply
-            http_deliver_response(io, st, msg.payload)
-        elseif msg isa _StreamBegin
-            http_stream_begin(io, st, msg.stream, msg.ack)
-        elseif msg isa _StreamChunk
-            http_stream_chunk(io, st, msg.bytes, msg.ack)
-        else
-            http_stream_end(io, st)
-        end
+        _deliver_reply!(io, msg)
     end
     return
 end
@@ -510,7 +685,7 @@ async handlers and streams are allowed to finish, everything else is retired.
 After `shutdown_timeout` even those are dropped."""
 function _drain_connections!(io::UringIO)
     forced = time() - io.stop_time > io.server.config.shutdown_timeout
-    for st in collect(values(io.states))
+    for st in _uring_snapshot!(io)
         st.retired && continue
         busy = st.inflight == :write || st.phase == :awaiting || st.phase == :streaming
         (forced || !busy) && http_retire(io, st)
@@ -518,8 +693,75 @@ function _drain_connections!(io::UringIO)
     return
 end
 
-"""Drain predicate for the event loop: true once every connection is released."""
-_drain_complete(io::UringIO)::Bool = isempty(io.states)
+"""Close the reply queue and fail buffered stream handshakes so blocked workers
+wake up instead of waiting on a dead engine."""
+function _close_reply_queue!(io::UringIO)
+    io.replies_closed && return
+    io.replies_closed = true
+    isopen(io.replies) && close(io.replies)
+    while isready(io.replies)
+        msg = try
+            take!(io.replies)
+        catch
+            break
+        end
+        _close_ack(msg)
+    end
+    return
+end
+
+"""Drain predicate for the event loop: true once every connection is released.
+Closing the reply queue at that point wakes any worker blocked on `put!`
+(its reply is for a gone connection) and fails buffered stream handshakes."""
+function _drain_done(io::UringIO)::Bool
+    isempty(io.states) || return false
+    _close_reply_queue!(io)
+    return true
+end
+
+"""Final teardown for one engine (normal drain or fatal loop error).
+
+Ordering matters: first stop wake syscalls and unblock workers, then tear down
+the ring (`close_engine!`) while pending SQEs still reference connection
+buffers, and only then close fds/free pending buffers/conn_t and pooled native
+connections. Called from the factory's `on_close` hook before the driver's
+idempotent final `close_engine!`."""
+function _close_uring_io!(io::UringIO, engine::Engine)
+    _stop_wake!(io)
+    _close_reply_queue!(io)
+    # Ring exit cancels/drops pending SQEs before any conn_t/buffer is freed.
+    close_engine!(engine)
+    for st in _uring_snapshot!(io)
+        try
+            http_finalize(io, st)
+        catch
+            try io_close(io, st) catch end
+            try io_release(io, st) catch end
+        end
+    end
+    # Defensive: close any entry not tied to a live state.
+    if !isempty(io.entries)
+        for (_, entry) in collect(io.entries)
+            entry.pending !== nothing && release!(io.buf_pool, entry.pending.buf)
+            entry.fd_open && close_fd!(entry.fd)
+        end
+        empty!(io.entries)
+    end
+    acc = io.accept_conn
+    if acc !== nothing
+        io.accept_conn = nothing
+        io.accept_armed = false
+        free_connection!(acc)
+    end
+    for conn in io.conn_pool.pool
+        free_connection!(conn)
+    end
+    empty!(io.conn_pool.pool)
+    empty!(io.buf_pool.pool)
+    empty!(io.free)
+    empty!(io.scratch)
+    return
+end
 
 """Close connections past their phase deadline (idle, headers or body timeout)."""
 function _sweep_expired!(io::UringIO)
@@ -527,19 +769,14 @@ function _sweep_expired!(io::UringIO)
     now - io.last_sweep < _SWEEP_INTERVAL && return
     io.last_sweep = now
 
-    expired = HTTPConn{Connection}[]
-    for (_, st) in io.states
-        http_expired(st, now) && push!(expired, st)
-    end
-
-    for st in expired
+    for st in _uring_snapshot!(io)
         st.retired && continue
-        http_retire(io, st)
+        http_expired(st, now) && http_retire(io, st)
     end
     return
 end
 
-# Delegates to the single Runtime pipeline (shared with Application/FakeTransport).
+# Delegates to the single Runtime pipeline (also used directly by tests).
 
 @inline _dispatch(server::Server, req::Request)::Response =
     dispatch(server.router, server.executor, server.catcher, req)

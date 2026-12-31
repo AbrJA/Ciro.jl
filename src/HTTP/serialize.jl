@@ -1,26 +1,35 @@
 # Zero-copy response serialization
 
 # Cached Date Header (refreshed every second, RFC 5322 format)
-# Thread-safety: _DATE_SEC is an Atomic so the stale-check is race-free.
-# _DATE_LOCK serialises the string update; after the lock the new string is
-# visible to all threads because `lock` issues a memory barrier.
+# Thread-safety: both fields are atomic (acquire/release), so readers never
+# race with the string publication. `_DATE_LOCK` only serialises refreshes so
+# concurrent requests in the same second format the date once.
 
 const _HTTP_DATE_FMT = DateFormat("e, dd u yyyy HH:MM:SS")  # stdlib Dates
 const _DATE_LOCK     = ReentrantLock()
-const _DATE_STR      = Ref{String}("")
-const _DATE_SEC      = Threads.Atomic{Int}(0)
+
+mutable struct _DateCache
+    @atomic sec::Int
+    @atomic str::String
+end
+
+const _DATE_CACHE = _DateCache(0, "")
 
 """Get the current HTTP Date header value (cached per-second, thread-safe)."""
 @inline function _http_date()::String
     sec = round(Int, time())
-    _DATE_SEC[] == sec && return _DATE_STR[]      # fast path — no lock
+    published = (@atomic :acquire _DATE_CACHE.sec)
+    if published == sec
+        return (@atomic :acquire _DATE_CACHE.str)
+    end
     lock(_DATE_LOCK) do
-        if _DATE_SEC[] != sec                     # double-checked
-            _DATE_STR[] = format(unix2datetime(sec), _HTTP_DATE_FMT) * " GMT"
-            _DATE_SEC[] = sec                     # write AFTER string is ready
+        if (@atomic :acquire _DATE_CACHE.sec) != sec
+            value = format(unix2datetime(sec), _HTTP_DATE_FMT) * " GMT"
+            @atomic :release _DATE_CACHE.str = value
+            @atomic :release _DATE_CACHE.sec = sec   # publish string first
         end
     end
-    return _DATE_STR[]
+    return (@atomic :acquire _DATE_CACHE.str)
 end
 
 "1xx, 204, 304 and 205 responses have no content (RFC 9110 §6.4.1, §15.3.6)."
@@ -48,6 +57,7 @@ its length still frames the headers, as required for HEAD.
 function serialize_response!(buf::Vector{UInt8}, response::Response;
                              close::Bool=false, head::Bool=false,
                              keepalive::Bool=false)::Int
+    _validate_headers(response.headers)
     code = response.status
     sl = status(code)
     sl_len = sizeof(sl)
@@ -159,11 +169,21 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
     forbid_cl = _status_forbids_content_length(code)
 
     headers_len = 0
+    has_cl = false
     for (k, v) in headers
+        if hdr_key_eq_ci(k, "content-length")
+            has_cl = true
+            if code == 205
+                _parse_content_length_value(v) == 0 ||
+                    throw(ArgumentError("205 responses cannot carry a non-zero Content-Length"))
+            end
+        end
         close && hdr_key_eq_ci(k, "connection") && continue
         forbid_cl && hdr_key_eq_ci(k, "content-length") && continue
         headers_len += sizeof(k) + 2 + sizeof(v) + 2
     end
+    add_zero_cl = code == 205 && !has_cl
+    add_zero_cl && (headers_len += sizeof("Content-Length: 0\r\n"))
 
     has_date = false
     for (k, _) in headers
@@ -197,6 +217,9 @@ function serialize_head!(buf::Vector{UInt8}, code::Int,
         cursor = _write_lit!(buf, cursor, "\r\n")
     end
 
+    if add_zero_cl
+        cursor = _write_lit!(buf, cursor, "Content-Length: 0\r\n")
+    end
     if chunked
         cursor = _write_lit!(buf, cursor, "Transfer-Encoding: chunked\r\n")
     end

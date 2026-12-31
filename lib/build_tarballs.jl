@@ -1,12 +1,16 @@
 # Local BinaryBuilder recipe for testing the native io_uring library:
 #   julia --project=/path/to/bb-env lib/build_tarballs.jl x86_64-linux-gnu --deploy=local --verbose
-# The canonical recipe for General registration lives in Yggdrasil (C/Ciro/build_tarballs.jl)
-# and pins a GitSource commit instead of this local DirectorySource.
+# The canonical recipe is merged in Yggdrasil (C/Ciro/build_tarballs.jl); it
+# pins the libciro-vX.Y.Z tag commit with `tag = "libciro-v$(version)"`.
+# This local copy uses DirectorySource for testing the working tree.
 
 using BinaryBuilder
 
+# Native library versions are independent from Ciro.jl package releases; the
+# major tracks ABI compatibility (first public ABI = 1). Yggdrasil pins a
+# libciro-vX.Y.Z tag commit, not a Ciro.jl release tag.
 name = "Ciro"
-version = v"0.1.0"
+version = v"1.0.0"
 
 sources = [
     DirectorySource(@__DIR__; target="lib"),

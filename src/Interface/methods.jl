@@ -14,15 +14,24 @@ module Methods
     @inline bitmask(m::UInt8)::UInt8 =
         (m == 0x00 || m > 0x07) ? 0x00 : UInt8(1) << (m - 1)
 
+    @inline function _token_eq(m::AbstractString, token::String)::Bool
+        n = ncodeunits(m)
+        n == ncodeunits(token) || return false
+        @inbounds for i in 1:n
+            codeunit(m, i) == codeunit(token, i) || return false
+        end
+        return true
+    end
+
     @inline function from_string(m::AbstractString)::UInt8
-        len = ncodeunits(m)
-        len == 3 && @inbounds(codeunit(m, 1)) == UInt8('G') && @inbounds(codeunit(m, 2)) == UInt8('E') && return GET
-        len == 3 && @inbounds(codeunit(m, 1)) == UInt8('P') && @inbounds(codeunit(m, 2)) == UInt8('U') && return PUT
-        len == 4 && @inbounds(codeunit(m, 1)) == UInt8('P') && @inbounds(codeunit(m, 2)) == UInt8('O') && return POST
-        len == 4 && @inbounds(codeunit(m, 1)) == UInt8('H') && @inbounds(codeunit(m, 2)) == UInt8('E') && return HEAD
-        len == 5 && @inbounds(codeunit(m, 1)) == UInt8('P') && @inbounds(codeunit(m, 2)) == UInt8('A') && return PATCH
-        len == 6 && @inbounds(codeunit(m, 1)) == UInt8('D') && @inbounds(codeunit(m, 2)) == UInt8('E') && return DELETE
-        len == 7 && @inbounds(codeunit(m, 1)) == UInt8('O') && @inbounds(codeunit(m, 2)) == UInt8('P') && return OPTIONS
+        n = ncodeunits(m)
+        n == 3 && return _token_eq(m, "GET") ? GET :
+                        _token_eq(m, "PUT") ? PUT : UNKNOWN
+        n == 4 && return _token_eq(m, "POST") ? POST :
+                        _token_eq(m, "HEAD") ? HEAD : UNKNOWN
+        n == 5 && _token_eq(m, "PATCH") && return PATCH
+        n == 6 && _token_eq(m, "DELETE") && return DELETE
+        n == 7 && _token_eq(m, "OPTIONS") && return OPTIONS
         return UNKNOWN
     end
 
@@ -33,14 +42,26 @@ module Methods
         return idx <= length(_STRINGS) ? _STRINGS[idx] : "UNKNOWN"
     end
 
-    "Convert a bitmask of methods to a comma-separated Allow header value."
-    function allow_header(mask::UInt8)::String
-        parts = String[]
-        for m in UInt8(1):UInt8(7)
-            (mask & bitmask(m)) != 0 && push!(parts, to_string(m))
+    const _ALLOW_HEADERS = let
+        strings = ntuple(128) do k
+            mask = UInt8(k - 1)
+            buf = IOBuffer()
+            first = true
+            for m in UInt8(1):UInt8(7)
+                if (mask & bitmask(m)) != 0
+                    first || print(buf, ", ")
+                    first = false
+                    print(buf, _STRINGS[Int(m) + 1])
+                end
+            end
+            String(take!(buf))
         end
-        return join(parts, ", ")
+        strings
     end
+
+    "Convert a bitmask of methods to a comma-separated Allow header value."
+    @inline allow_header(mask::UInt8)::String =
+        @inbounds _ALLOW_HEADERS[Int(mask & 0x7f) + 1]
 end
 
 export Methods

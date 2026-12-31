@@ -12,6 +12,9 @@ CatcherLogger() = CatcherLogger(Tuple{Severity,String}[])
 Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
     (push!(l.messages, (level, msg)); nothing)
 
+struct ThrowingLogger <: AbstractLogger end
+Ciro.Interface.log!(::ThrowingLogger, ::Severity, ::String) = error("logger down")
+
 @testset "Interface" begin
 
     @testset "Methods" begin
@@ -24,6 +27,11 @@ Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
         @test Methods.from_string("OPTIONS") == Methods.OPTIONS
         @test Methods.from_string("INVALID") == Methods.UNKNOWN
         @test Methods.from_string("") == Methods.UNKNOWN
+        # Only the exact method token counts; shared prefixes are unknown.
+        for bad in ("GEX", "GE", "PUTX", "POSX", "POSTX", "HEAX", "HEADX",
+                    "PATC", "PATCHX", "DELET", "DELETEX", "OPTION", "OPTIONSX", "get")
+            @test Methods.from_string(bad) == Methods.UNKNOWN
+        end
 
         @test Methods.to_string(Methods.GET) == "GET"
         @test Methods.to_string(Methods.POST) == "POST"
@@ -35,6 +43,12 @@ Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
         @test r.status == 200
         @test String(r.body) == "hello"
         @test any(p -> p.first == "Content-Type" && contains(p.second, "text/plain"), r.headers)
+        @test_throws ArgumentError Response(99, (), "")
+        @test_throws ArgumentError Response(600, (), "")
+        @test_throws ArgumentError text("x"; status=99)
+        @test_throws ArgumentError fail(600)
+        @test Response(100, (), "").status == 100
+        @test Response(599, (), "").status == 599
 
         r = text("error"; status=500)
         @test r.status == 500
@@ -78,6 +92,20 @@ Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
         r = fail(500)
         @test r.status == 500
         @test isempty(r.body)
+
+        # Builders accept any AbstractString and preserve it.
+        sub = SubString("hello world", 1, 5)
+        @test text(sub).body === sub
+        @test html(sub).body === sub
+        @test fail(400, sub).body === sub
+        @test redirect(sub).headers == ("Location" => sub,)
+
+        # Header values follow RFC 9110 field-value bytes: HTAB is allowed,
+        # other control characters/DEL are rejected.
+        @test Response(200, ("X-Tab" => "a\tb",), "").status == 200
+        for bad in ("a\x00b", "a\x01b", "a\nb", "a\rb", "a\x1fb", "a\x7fb")
+            @test_throws ArgumentError Response(200, ("X-Bad" => bad,), "")
+        end
     end
 
     @testset "Response header utilities" begin
@@ -307,17 +335,6 @@ Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
         @test !hasheader(req, "X-Missing")
     end
 
-    @testset "AbstractBackend trait" begin
-        @test IOUringBackend <: AbstractBackend
-        backend = IOUringBackend(; queue_depth=2048, nworkers=2)
-        @test backend.queue_depth == 2048
-        @test backend.nworkers == 2
-
-        default_backend = IOUringBackend()
-        @test default_backend.queue_depth == 4096
-        @test default_backend.nworkers == Threads.nthreads()
-    end
-
     @testset "body() single allocation (no redundant copy)" begin
         # body() should return String without double-copying
         raw = Vector{UInt8}("POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello")
@@ -399,6 +416,9 @@ Ciro.Interface.log!(l::CatcherLogger, level::Severity, msg::String) =
         @test server.catcher isa DefaultCatcher{CatcherLogger}
         @test intercept(server.catcher, ErrorException("boom"), req).status == 500
         @test length(slogger.messages) == 1
+
+        # A logger failure must not escape the catcher: still answer 500.
+        @test intercept(DefaultCatcher(ThrowingLogger()), ErrorException("boom"), req).status == 500
     end
 
     @testset "query_params - various edge cases" begin

@@ -59,6 +59,13 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         resp = Response(205, ("Content-Length" => "5",), "ignored")
         @test_throws ArgumentError Ciro.Core.serialize_response!(buf, resp)
 
+        # A Response whose mutable headers were changed after construction is
+        # re-validated at serialization (prevents CRLF injection at the wire).
+        mutated = Pair{String,String}["Content-Type" => "text/plain"]
+        resp_mut = Response(200, mutated, "hi")
+        push!(mutated, "X-Bad" => "a\r\nInjected: 1")
+        @test_throws ArgumentError Ciro.Core.serialize_response!(buf, resp_mut)
+
         # Buffer auto-resize for large response
         big_body = repeat("x", 100_000)
         resp = text(big_body)
@@ -497,7 +504,7 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         @test Ciro.Core._resolve_backend(:sockets) === :sockets
         expected = Ciro.Backend.io_uring_available() ? :uring : :sockets
         @test Ciro.Core._resolve_backend(:auto) === expected
-        @test io_uring_available() === (Sys.islinux() && isfile(Ciro.Backend._LIB))
+        @test io_uring_available() === (Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[])
         if Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
             @test Ciro.Core._resolve_backend(:uring) === :uring
         else
@@ -511,8 +518,11 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         @test_throws ArgumentError start!(server; queue_depth=0)
         @test_throws ArgumentError Server(; router, max_headers=0)
         @test_throws ArgumentError Server(; router, stream_timeout_ms=-1)
+        @test_throws ArgumentError Server(; router, write_timeout_ms=-1)
         @test Server(; router, max_headers=128).config.max_headers == 128
         @test Server(; router, stream_timeout_ms=500).config.stream_timeout_ms == 500
+        @test Server(; router, write_timeout_ms=0).config.write_timeout_ms == 0
+        @test Server(; router).config.write_timeout_ms == 30_000
         @test length(Ciro.HTTP.HTTPConn(nothing; max_headers=128).hbuf.raw) == 128
         server.runtime.running[] = true
         @test_throws ArgumentError start!(server)
@@ -649,5 +659,93 @@ Base.codeunit(s::CustomString, i::Integer) = codeunit(s.data, i)
         @test req.path == "/users/42"
         @test header(req, "Host") == "x"
         @test isempty(body(req))
+    end
+
+    @testset "HTTP date cache publication" begin
+        date_re = r"^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$"
+        @test occursin(date_re, Ciro.HTTP._http_date())
+        tasks = [Threads.@spawn begin
+                     ok = true
+                     for _ in 1:200
+                         s = Ciro.HTTP._http_date()
+                         ok &= occursin(date_re, s)
+                     end
+                     ok
+                 end for _ in 1:4]
+        @test all(fetch, tasks)
+    end
+
+    @testset "uring reply queue is bounded and closes on drain" begin
+        router = Trie()
+        sync_server = Server(; router)
+        @test Ciro.Core._reply_channel_capacity(sync_server, 2) == 64
+        async_server = Server(; router, executor=AsyncExecutor(; max_pending=10))
+        @test Ciro.Core._reply_channel_capacity(async_server, 4) == 10 + 4 + 64
+
+        fake_engine = Ciro.Backend.Engine(Ptr{Cvoid}(0), 0)
+        io = Ciro.Core.UringIO(async_server, fake_engine; reply_capacity=2)
+        @test Ciro.Core._drain_done(io) == true
+        @test !isopen(io.replies)
+    end
+
+    @testset "uring enables TCP_NODELAY lazily for keep-alive" begin
+        if Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
+            router = Trie()
+            server = Server(; router)
+            engine = Ciro.Backend.Engine(Ptr{Cvoid}(0), 0)
+            io = Ciro.Core.UringIO(server, engine; reply_capacity=2)
+            conn = Ciro.Backend.create_connection()
+            fd = ccall(:socket, Cint, (Cint, Cint, Cint), 2, 1, 0)
+            @test fd >= 0
+            st = Ciro.HTTP.HTTPConn(conn)
+            entry = Ciro.Core.ConnEntry(Cint(fd), true, nothing, false)
+            io.entries[conn.ptr] = entry
+            val = Ref{Cint}(0)
+            len = Ref{UInt32}(4)
+            @test ccall(:getsockopt, Cint,
+                        (Cint, Cint, Cint, Ref{Cint}, Ref{UInt32}),
+                        fd, 6, 1, val, len) == 0
+            @test val[] == 0
+
+            Ciro.Core.io_keepalive!(io, st)
+            @test entry.nodelay
+            len[] = 4
+            @test ccall(:getsockopt, Cint,
+                        (Cint, Cint, Cint, Ref{Cint}, Ref{UInt32}),
+                        fd, 6, 1, val, len) == 0
+            @test val[] != 0
+            Ciro.Core.io_keepalive!(io, st)  # idempotent
+
+            ccall(:close, Cint, (Cint,), fd)
+            Ciro.Backend.free_connection!(conn)
+        end
+    end
+
+    @testset "uring engine teardown finalizes active connections" begin
+        if Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
+            router = Trie()
+            server = Server(; router)
+            engine = Ciro.Backend.init_engine(0)
+            @test engine !== nothing
+            io = Ciro.Core.UringIO(server, engine; reply_capacity=2)
+            conn = Ciro.Backend.create_connection()
+            fd = ccall(:open, Cint, (Cstring, Cint), "/dev/null", 0)
+            @test fd >= 0
+            st = Ciro.HTTP.HTTPConn(conn)
+            io.states[conn.ptr] = st
+            io.entries[conn.ptr] = Ciro.Core.ConnEntry(Cint(fd), true, nothing, false)
+            Threads.atomic_add!(server.runtime.conn_count, 1)
+            io.accept_conn = Ciro.Backend.create_connection()
+
+            Ciro.Core._close_uring_io!(io, engine)
+            @test engine.ptr == C_NULL
+            @test isempty(io.states)
+            @test isempty(io.entries)
+            @test isempty(io.conn_pool.pool)
+            @test io.accept_conn === nothing
+            @test server.runtime.conn_count[] == 0
+            # The connection fd was closed (F_GETFD returns -1/EBADF).
+            @test ccall(:fcntl, Cint, (Cint, Cint), Cint(fd), Cint(1)) == -1
+        end
     end
 end

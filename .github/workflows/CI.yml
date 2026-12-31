@@ -12,6 +12,9 @@ jobs:
       # The io_uring event loop blocks its thread in ccall; wire tests need a
       # second thread for the test driver.
       JULIA_NUM_THREADS: 4
+      # Linux source-build jobs test the checkout library via explicit override;
+      # non-Linux leaves this empty and falls back to Sockets.
+      CIRO_LIB_PATH: ${{ matrix.os == 'ubuntu-latest' && format('{0}/lib/ciro.so', github.workspace) || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -38,12 +41,105 @@ jobs:
           sudo apt-get install -y liburing-dev
           make -C lib
       - uses: julia-actions/julia-buildpkg@v1
+      - name: Verify native backend is active (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          julia --project=. -e 'using Ciro; Ciro.Backend._LIB_SOURCE[] === :env || error("expected CIRO_LIB_PATH override"); Ciro.io_uring_available() || error("io_uring backend unavailable; lib/ciro.so was not built")'
+      - name: Verify Sockets fallback (non-Linux)
+        if: runner.os != 'Linux'
+        run: |
+          julia --project=. -e 'using Ciro; Ciro.Backend._LIB_SOURCE[] === :none || error("expected :none on non-Linux"); !Ciro.io_uring_available() || error("io_uring should be unavailable on non-Linux")'
       - uses: julia-actions/julia-runtest@v1
+      - name: Allocation budgets (strict)
+        if: runner.os == 'Linux'
+        run: julia --project=. benchmarks/alloc_bench.jl
       - uses: julia-actions/julia-processcoverage@v1
       - uses: codecov/codecov-action@v7
         if: runner.os == 'Linux'
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
-  # Docs job returns in Stage 4: needs the Documenter deploy setup
-  # (gh-pages branch + token) and the full API doc pass.
+  jll-linux:
+    name: Ciro_jll Linux - Julia ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    env:
+      JULIA_NUM_THREADS: 4
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1'
+          - 'lts'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Verify Ciro_jll backend (no local library built)
+        run: |
+          julia --project=. -e 'using Ciro; Ciro.Backend._LIB_SOURCE[] === :jll || error("expected Ciro_jll artifact, got $(Ciro.Backend._LIB_SOURCE[])"); Ciro.io_uring_available() || error("io_uring backend unavailable via Ciro_jll"); Ciro.Backend.abi_version() == 1 || error("unexpected native ABI")'
+      - name: Native backend tests via Ciro_jll
+        run: julia --project=. test/backend_test.jl
+      - name: Wire smoke via Ciro_jll
+        run: julia --project=. benchmarks/e2e_bench.jl --backend=uring --threads=4 --connections=8 --duration=1 --warmup=0
+  docs:
+    name: Docs build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - name: Build documentation
+        run: |
+          julia --project=docs -e 'using Pkg; Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate()'
+          julia --project=docs docs/make.jl
+  threads-single:
+    name: Julia ${{ matrix.version }} - single thread
+    runs-on: ubuntu-latest
+    env:
+      JULIA_NUM_THREADS: 1
+      CIRO_LIB_PATH: ${{ github.workspace }}/lib/ciro.so
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v3
+      - name: Build native io_uring backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liburing-dev
+          make -C lib
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1
+  bench-informational:
+    name: End-to-end benchmark (informational)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      CIRO_LIB_PATH: ${{ github.workspace }}/lib/ciro.so
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - name: Build native io_uring backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y liburing-dev
+          make -C lib
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Run benchmark (does not gate)
+        run: |
+          julia --project=. benchmarks/e2e_bench.jl --backend=uring --threads=4 --connections=32 --duration=2 --warmup=1
+          julia --project=. benchmarks/e2e_bench.jl --backend=sockets --threads=4 --connections=32 --duration=2 --warmup=1

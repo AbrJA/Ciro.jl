@@ -19,6 +19,7 @@ struct ServerConfig
     body_timeout_ms   :: Int
     idle_timeout_ms   :: Int
     stream_timeout_ms :: Int
+    write_timeout_ms  :: Int
     max_connections   :: Int
     shutdown_timeout  :: Float64
 end
@@ -35,6 +36,7 @@ function ServerConfig(;
     body_timeout_ms::Int        = 30_000,
     idle_timeout_ms::Int        = 60_000,
     stream_timeout_ms::Int      = 0,
+    write_timeout_ms::Int       = 30_000,
     max_connections::Int        = 1024,
     shutdown_timeout::Float64   = 5.0,
 )
@@ -51,21 +53,43 @@ function ServerConfig(;
     body_timeout_ms > 0 || throw(ArgumentError("body_timeout_ms must be positive, got $body_timeout_ms"))
     idle_timeout_ms > 0 || throw(ArgumentError("idle_timeout_ms must be positive, got $idle_timeout_ms"))
     stream_timeout_ms >= 0 || throw(ArgumentError("stream_timeout_ms must be >= 0, got $stream_timeout_ms"))
+    write_timeout_ms >= 0 || throw(ArgumentError("write_timeout_ms must be >= 0, got $write_timeout_ms"))
     max_connections > 0 || throw(ArgumentError("max_connections must be positive, got $max_connections"))
     shutdown_timeout >= 0 || throw(ArgumentError("shutdown_timeout must be >= 0, got $shutdown_timeout"))
     return ServerConfig(backend, host_str, port, backlog, max_body_size, max_header_bytes,
                         max_headers, header_timeout_ms, body_timeout_ms, idle_timeout_ms,
-                        stream_timeout_ms, max_connections, shutdown_timeout)
+                        stream_timeout_ms, write_timeout_ms, max_connections, shutdown_timeout)
+end
+
+"""Log without letting a buggy custom logger take down serving/shutdown."""
+@inline function _safe_log!(logger::AbstractLogger, level::Severity, msg::String)
+    try
+        log!(logger, level, msg)
+    catch
+    end
+    return nothing
 end
 
 """Mutable per-process state: whether we are serving and how many connections
-are open. Shared by the workers through the `Server` object."""
+are open. Shared by the workers through the `Server` object.
+
+`running` is read on every response; `conn_count` is written only when a
+connection is accepted/released. Padding keeps them off the same cache line
+so accept churn does not invalidate the hot `running` reads. The global
+admission counter is intentional: `max_connections` is a server-wide exact
+cap, so it cannot be replaced by per-engine shards without changing that
+contract."""
 struct ServerRuntime
     running    :: Threads.Atomic{Bool}
+    _pad1      :: NTuple{7,UInt64}
     conn_count :: Threads.Atomic{Int}
+    _pad2      :: NTuple{7,UInt64}
 end
 
-ServerRuntime() = ServerRuntime(Threads.Atomic{Bool}(false), Threads.Atomic{Int}(0))
+ServerRuntime() = ServerRuntime(Threads.Atomic{Bool}(false),
+                                ntuple(_ -> UInt64(0), 7),
+                                Threads.Atomic{Int}(0),
+                                ntuple(_ -> UInt64(0), 7))
 
 struct Server{
     R <: AbstractRouter,
@@ -112,6 +136,7 @@ function Server(;
     body_timeout_ms::Int        = 30_000,
     idle_timeout_ms::Int        = 60_000,
     stream_timeout_ms::Int      = 0,
+    write_timeout_ms::Int       = 30_000,
     max_connections::Int        = 1024,
     shutdown_timeout::Float64   = 5.0,
     on_start                    = nothing,
@@ -123,7 +148,7 @@ function Server(;
         throw(ArgumentError("on_stop must be a function or nothing"))
     config = ServerConfig(; backend, host, port, backlog, max_body_size, max_header_bytes,
                           max_headers, header_timeout_ms, body_timeout_ms, idle_timeout_ms,
-                          stream_timeout_ms, max_connections, shutdown_timeout)
+                          stream_timeout_ms, write_timeout_ms, max_connections, shutdown_timeout)
     return Server(router, logger, catcher, executor, telemetry, config, ServerRuntime(),
                   on_start, on_stop)
 end
@@ -167,8 +192,9 @@ path (hook failures are logged).
 
 `nworkers` defaults to `nthreads()` for `:uring` and `1` for `:sockets` (the
 Sockets backend uses a single accept loop and ignores `nworkers`). With
-`backend=:auto`, io_uring is chosen on Linux when `lib/ciro.so` is present and
-the portable Sockets backend is used otherwise.
+`backend=:auto`, io_uring is chosen on Linux when `CIRO_LIB_PATH` or the
+`Ciro_jll` artifact is available, and the portable Sockets backend is used
+otherwise.
 
 !!! note
     SIGTERM cannot be intercepted by ordinary Julia code; send SIGINT instead
@@ -187,17 +213,17 @@ function start!(server::Server; queue_depth::Int=4096, nworkers::Int=0)
         requested = nworkers
         nworkers = _effective_nworkers(server.executor, nworkers, nthreads())
         if nworkers != requested
-            log!(server.logger, Warn,
+            _safe_log!(server.logger, Warn,
                  "async executor: reducing nworkers from $requested to $nworkers so a " *
                  "thread stays free for handlers (run Julia with more threads than workers)")
         end
     elseif nworkers > 1
-        log!(server.logger, Warn,
+        _safe_log!(server.logger, Warn,
              "sockets backend ignores nworkers=$nworkers (single accept loop)")
         nworkers = 1
     end
     start_executor!(server.executor, server.telemetry)
-    log!(server.logger, Info,
+    _safe_log!(server.logger, Info,
          "Ciro starting on $(server.config.host):$(server.config.port) (backend=:$backend)")
     try
         server.on_start === nothing || server.on_start(server)
@@ -206,7 +232,7 @@ function start!(server::Server; queue_depth::Int=4096, nworkers::Int=0)
         if e isa InterruptException
             # graceful interrupt: fall through to finally
         else
-            log!(server.logger, Error,
+            _safe_log!(server.logger, Error,
                  "Ciro server error: $(_escape_log_field(sprint(showerror, e)))")
             rethrow(e)
         end
@@ -217,18 +243,18 @@ function start!(server::Server; queue_depth::Int=4096, nworkers::Int=0)
             try
                 server.on_stop(server)
             catch err
-                log!(server.logger, Error,
+                _safe_log!(server.logger, Error,
                      "Ciro on_stop hook failed: $(_escape_log_field(sprint(showerror, err)))")
             end
         end
-        log!(server.logger, Info, "Ciro stopped")
+        _safe_log!(server.logger, Info, "Ciro stopped")
     end
 end
 
 """Request a graceful stop; `start!` drains and returns."""
 function stop!(server::Server)
     server.runtime.running[] = false
-    log!(server.logger, Info, "Ciro stop requested")
+    _safe_log!(server.logger, Info, "Ciro stop requested")
     return server
 end
 

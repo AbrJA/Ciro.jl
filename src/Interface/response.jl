@@ -13,20 +13,29 @@ whatever it receives (`String`, `SubString`, `StringView`, `Vector{UInt8}`,
 
 Header names must be RFC 9110 tokens and values must not contain CR, LF or NUL;
 violations throw `ArgumentError` at construction, which closes the header
-injection path before anything reaches the wire. Use [`with_header`](@ref) to
+injection path before anything reaches the wire. The status must be in
+`100:599` (otherwise `ArgumentError` is thrown). Use [`with_header`](@ref) to
 derive a response with an extra header without mutating the original.
 """
+@inline function _validate_status(status::Int)::Nothing
+    100 <= status <= 599 ||
+        throw(ArgumentError("response status must be in 100:599, got $status"))
+    return nothing
+end
+
 struct Response{H,B}
     status  :: Int
     headers :: H
     body    :: B
 
     function Response{H,B}(status::Int, headers, body) where {H,B}
+        _validate_status(status)
         _validate_headers(headers)
         return new{H,B}(status, headers, body)
     end
 
     function Response{H,B}(status::Int, headers, body, ::Val{:trusted}) where {H,B}
+        _validate_status(status)
         return new{H,B}(status, headers, body)
     end
 end
@@ -57,7 +66,8 @@ end
 @inline function _valid_header_value(v::AbstractString)::Bool
     for i in 1:ncodeunits(v)
         b = @inbounds codeunit(v, i)
-        (b == 0x0d || b == 0x0a || b == 0x00) && return false
+        # RFC 9110 field-value: HTAB, SP, VCHAR and obs-text; no other CTLs/DEL.
+        (b == 0x09 || (0x20 <= b <= 0x7e) || b >= 0x80) || return false
     end
     return true
 end
@@ -83,12 +93,12 @@ function _validate_headers(headers)
         _valid_header_name(k) ||
             throw(ArgumentError("invalid HTTP header name: $(repr(k))"))
         _valid_header_value(v) ||
-            throw(ArgumentError("invalid HTTP header value for '$k': CR/LF/NUL are not allowed"))
-        if _hdr_key_eq(k, "Content-Length")
+            throw(ArgumentError("invalid HTTP header value for '$k': CR/LF/NUL or control characters are not allowed"))
+        if hdr_key_eq_ci(k, "Content-Length")
             cl_seen && throw(ArgumentError("multiple Content-Length headers are not allowed"))
             _parse_content_length_value(v)
             cl_seen = true
-        elseif _hdr_key_eq(k, "Transfer-Encoding")
+        elseif hdr_key_eq_ci(k, "Transfer-Encoding")
             throw(ArgumentError("Transfer-Encoding is not allowed in a Response; use stream() for chunked bodies"))
         end
     end
@@ -106,8 +116,8 @@ const _HTML_HEADERS = ("Content-Type" => "text/html; charset=utf-8",)
 const _JSON_HEADERS = ("Content-Type" => "application/json; charset=utf-8",)
 const _PLAIN_HEADERS = ("Content-Type" => "text/plain",)
 
-text(body::String; status::Int=200) = _response(status, _TEXT_HEADERS, body)
-html(body::String; status::Int=200) = _response(status, _HTML_HEADERS, body)
+text(body::AbstractString; status::Int=200) = _response(status, _TEXT_HEADERS, body)
+html(body::AbstractString; status::Int=200) = _response(status, _HTML_HEADERS, body)
 
 """
     json(body::AbstractString; status=200)
@@ -128,8 +138,8 @@ response.
 """
 json(value, encoder; status::Int=200) = json(encoder(value); status=status)
 
-redirect(url::String; status::Int=302) = Response(status, ("Location" => url,), "")
-fail(status::Int, message::String="") = _response(status, _PLAIN_HEADERS, message)
+redirect(url::AbstractString; status::Int=302) = Response(status, ("Location" => url,), "")
+fail(status::Int, message::AbstractString="") = _response(status, _PLAIN_HEADERS, message)
 
 """
     with_header(response::Response, header::Pair) -> Response
@@ -158,6 +168,7 @@ const STATUS = let
     v[200] = "HTTP/1.1 200 OK\r\n"
     v[201] = "HTTP/1.1 201 Created\r\n"
     v[204] = "HTTP/1.1 204 No Content\r\n"
+    v[205] = "HTTP/1.1 205 Reset Content\r\n"
     v[301] = "HTTP/1.1 301 Moved Permanently\r\n"
     v[302] = "HTTP/1.1 302 Found\r\n"
     v[304] = "HTTP/1.1 304 Not Modified\r\n"

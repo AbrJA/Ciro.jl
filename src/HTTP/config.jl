@@ -15,4 +15,5 @@ struct HTTPConfig
     idle_timeout_ms   :: Int
     max_headers       :: Int
     stream_timeout_ms :: Int
+    write_timeout_ms  :: Int
 end

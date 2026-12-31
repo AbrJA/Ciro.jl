@@ -19,6 +19,8 @@ mutable struct HTTPConn{H}
     phase       :: Symbol         # :headers | :body | :writing
     header_len  :: Int
     body_need   :: Int
+    drain_bytes :: Int          # unread request body to discard before close
+    drain_chunked :: Bool       # discard remaining chunked framing before close
     chunked     :: Bool
     close_after :: Bool
     deadline    :: Float64
@@ -45,12 +47,24 @@ HTTPConn(handle::H; max_headers::Int=64) where {H} =
     HTTPConn{H}(handle, Vector{UInt8}(undef, 0), 0, 0,
                 HeaderBuffer(max_headers), ChunkedDecoder(), Vector{UInt8}(undef, 0), 0, 0,
                 Vector{UInt8}(undef, 0), 0, Vector{UInt8}(undef, 0), 0,
-                :headers, 0, 0, false, false, 0.0, :none, false, 0,
+                :headers, 0, 0, 0, false, false, false, 0.0, :none, false, 0,
                 false, false, false, false, nothing,
                 Pair{Symbol,UnitRange{Int}}[], nothing,
                 UInt8(0), "", 0.0, 0, 0, false, false)
 
 """Reset every field for a new connection, reusing the allocated buffers."""
+# Return the chunked decoder to a fresh start-of-message state. Call for each
+# new chunked request on a reused connection.
+@inline function _reset_decoder!(d::ChunkedDecoder)
+    d.bytes_left_in_chunk = 0
+    d.consume_trailer = 1
+    d._hex_count = 0
+    d._state = 0
+    d._total_read = 0
+    d._total_overhead = 0
+    return d
+end
+
 function http_reset!(st::HTTPConn)
     st.gen += 1
     st.rlen = 0
@@ -66,6 +80,8 @@ function http_reset!(st::HTTPConn)
     st.phase = :headers
     st.header_len = 0
     st.body_need = 0
+    st.drain_bytes = 0
+    st.drain_chunked = false
     st.chunked = false
     st.close_after = false
     st.deadline = 0.0
@@ -85,12 +101,6 @@ function http_reset!(st::HTTPConn)
     st.t_status = 0
     st.t_reported = false
     st.t_streaming = false
-    d = st.decoder
-    d.bytes_left_in_chunk = 0
-    d.consume_trailer = 1
-    d._hex_count = 0
-    d._state = 0
-    d._total_read = 0
-    d._total_overhead = 0
+    _reset_decoder!(st.decoder)
     return st
 end

@@ -81,6 +81,16 @@ using PicoHTTPParser
         @test method_not_allowed(delete_result)
         @test delete_result.allowed & Methods.bitmask(Methods.GET) != 0
         @test delete_result.allowed & Methods.bitmask(Methods.POST) != 0
+
+        # Auto-HEAD applies to wildcard GET routes too.
+        @test delete_result.allowed & Methods.bitmask(Methods.HEAD) != 0
+        head_result = route(r, Methods.HEAD, "/assets/app.js")
+        @test matched(head_result)
+        head_req = RequestContext(Ciro.Request("HEAD", "/assets/app.js"))
+        head_resp = head_result.handler(head_req)
+        @test head_resp.status == 200
+        @test header(head_resp, "Content-Length") == "3"
+        @test isempty(head_resp.body)
     end
 
     @testset "Frozen router" begin
@@ -311,6 +321,15 @@ using PicoHTTPParser
         @test not_found(route(r, Methods.GET, "/items/too-long-string-that-is-not-a-valid-uuid"))
         @test not_found(route(r, Methods.GET, "/items/" * "x"^36))
         @test not_found(route(r, Methods.GET, "/items/550e8400xe29b-41d4-a716-446655440000"))
+    end
+
+    @testset "Invalid parameter specs fail at registration" begin
+        r = Trie()
+        @test_throws ArgumentError get!(r, "/x/:", _ -> text("x"))
+        @test_throws ArgumentError get!(r, "/x/:id::Bogus", _ -> text("x"))
+        @test_throws ArgumentError get!(r, "/x/:id::Int::Extra", _ -> text("x"))
+        @test_throws ArgumentError get!(r, "/x/:a:b", _ -> text("x"))
+        @test not_found(route(r, Methods.GET, "/x/42"))
     end
 
     @testset "Typed parameters - Float64" begin

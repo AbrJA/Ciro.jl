@@ -4,7 +4,9 @@ version = "0.1.0"
 authors = ["AbrJA <abraham.jaimes.mx@gmail.com>"]
 
 [deps]
+Ciro_jll = "8eff2080-dfa5-55ce-9f09-9d8d12b2a0cb"
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
 PicoHTTPParser = "7dfb699f-0de3-4c94-bc59-7670dfa845e2"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
@@ -18,11 +20,15 @@ CiroJSONExt = "JSON"
 
 [compat]
 Aqua = "0.8"
+Ciro_jll = "1"
 Dates = "1"
 JET = "0.9, 0.10, 0.11, 0.12, 0.13"
+Libdl = "1"
 JSON = "1"
 PicoHTTPParser = "0.3"
 PrecompileTools = "1"
+Random = "1"
+SHA = "0.7, 1"
 Sockets = "1"
 StringViews = "1, 2"
 Test = "1"
@@ -32,7 +38,9 @@ julia = "1.10"
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
 JET = "c3a54625-cd67-489e-a8e7-0a5a0ff4e31b"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "Aqua", "JET", "JSON"]
+test = ["Test", "Aqua", "JET", "JSON", "Random", "SHA"]

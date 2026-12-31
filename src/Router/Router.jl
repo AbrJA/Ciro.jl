@@ -17,12 +17,18 @@ struct ParamSpec
     type :: Symbol  # :String, :Int, :Float64, :UUID
 end
 
-@inline function _parse_param(seg::String)::ParamSpec
-    raw = seg[2:end]
-    parts = split(raw, "::", limit=2)
-    name = Symbol(parts[1])
+const _PARAM_TYPES = (:String, :Int, :Float64, :UUID)
+
+function _parse_param(seg::String)::ParamSpec
+    parts = split(seg[2:end], "::", limit=2)
+    name_str = parts[1]
+    (isempty(name_str) || occursin(':', name_str)) &&
+        throw(ArgumentError("invalid route parameter name in $(repr(seg))"))
     type = length(parts) == 2 ? Symbol(parts[2]) : :String
-    return ParamSpec(name, type)
+    type in _PARAM_TYPES ||
+        throw(ArgumentError("unsupported route parameter type $(repr(type)) in " *
+                            "$(repr(seg)); expected :String, :Int, :Float64 or :UUID"))
+    return ParamSpec(Symbol(name_str), type)
 end
 
 @inline function _validate_param(value::AbstractString, spec::ParamSpec)::Bool
@@ -30,7 +36,7 @@ end
     spec.type === :Int && return _is_integer(value)
     spec.type === :Float64 && return _is_number(value)
     spec.type === :UUID && return _is_uuid(value)
-    return true
+    return false
 end
 
 @inline function _is_integer(s::AbstractString)::Bool
@@ -171,6 +177,10 @@ function Interface.register!(trie::Trie, method::UInt8, pattern::String, handler
         elseif seg == "*"
             node.wildcard = _set_method(node.wildcard, method, endpoint)
             node.wmask |= Methods.bitmask(method)
+            if method == Methods.GET && _get_method(node.wildcard, Methods.HEAD) === nothing
+                node.wildcard = _set_method(node.wildcard, Methods.HEAD, _head_endpoint(endpoint))
+                node.wmask |= Methods.bitmask(Methods.HEAD)
+            end
             return trie
         else
             if !haskey(node.children, seg)
@@ -187,22 +197,27 @@ function Interface.register!(trie::Trie, method::UInt8, pattern::String, handler
     # the response is sent without a body and with the GET entity's
     # Content-Length, which is what HEAD must report.
     if method == Methods.GET && _get_method(node.handlers, Methods.HEAD) === nothing
-        head_endpoint = Endpoint(function(ctx)
-            resp = endpoint(ctx)
-            # A stream is passed through: the HTTP layer sends headers only for
-            # HEAD and never runs the body. Non-Response returns are normalized
-            # exactly like dispatch does, so auto-HEAD cannot 500 on them.
-            resp isa Stream && return resp
-            resp isa Response || (resp = text(string(resp)))
-            headers = Pair{String,String}[k => v for (k, v) in resp.headers]
-            _set_content_length!(headers, _body_length(resp.body))
-            return Response(resp.status, headers, UInt8[])
-        end; metadata=endpoint.metadata, limits=endpoint.limits)
-        node.handlers = _set_method(node.handlers, Methods.HEAD, head_endpoint)
+        node.handlers = _set_method(node.handlers, Methods.HEAD, _head_endpoint(endpoint))
         node.hmask |= Methods.bitmask(Methods.HEAD)
     end
 
     return trie
+end
+
+"""Wrap a GET endpoint as its automatic HEAD endpoint (same metadata/limits)."""
+function _head_endpoint(endpoint::Endpoint)
+    handler = function(ctx)
+        resp = endpoint(ctx)
+        # A stream is passed through: the HTTP layer sends headers only for
+        # HEAD and never runs the body. Non-Response returns are normalized
+        # exactly like dispatch does, so auto-HEAD cannot 500 on them.
+        resp isa Stream && return resp
+        resp isa Response || (resp = text(string(resp)))
+        headers = Pair{String,String}[k => v for (k, v) in resp.headers]
+        _set_content_length!(headers, _body_length(resp.body))
+        return Response(resp.status, headers, UInt8[])
+    end
+    return Endpoint(handler; metadata=endpoint.metadata, limits=endpoint.limits)
 end
 
 function _set_content_length!(headers::Vector{Pair{String,String}}, n::Int)

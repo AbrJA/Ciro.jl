@@ -60,17 +60,8 @@ struct NullTelemetry <: AbstractTelemetry end
 telemetry_active(::NullTelemetry)::Bool = false
 telemetry_capture_path(::NullTelemetry)::Bool = false
 
-"""
-    ServerMetrics <: AbstractTelemetry
-
-Atomic counters, safe to read from any task while the server runs. Enable with
-`Server(; telemetry=ServerMetrics())` and read a consistent snapshot with
-[`metrics_snapshot`](@ref). Paths are not captured. Besides request/response
-counters, the snapshot exposes the active connection gauge, the async executor
-pending gauge, and the shed counter (503 responses from connection or executor
-overload).
-"""
-struct ServerMetrics <: AbstractTelemetry
+# One shard per Julia thread id; each thread updates only its own atomics.
+mutable struct _MetricsShard
     requests           :: Threads.Atomic{Int}
     responses          :: Threads.Atomic{Int}
     status_1xx         :: Threads.Atomic{Int}
@@ -88,90 +79,145 @@ end
 
 @inline _counter() = Threads.Atomic{Int}(0)
 
-ServerMetrics() = ServerMetrics(_counter(), _counter(), _counter(), _counter(),
+_MetricsShard() = _MetricsShard(_counter(), _counter(), _counter(), _counter(),
                                 _counter(), _counter(), _counter(), _counter(),
                                 _counter(), _counter(), _counter(), _counter(),
                                 _counter())
 
+"""
+    ServerMetrics <: AbstractTelemetry
+
+Atomic counters sharded per thread, safe to read from any task while the
+server runs. Enable with `Server(; telemetry=ServerMetrics())` and read a
+consistent-enough snapshot with [`metrics_snapshot`](@ref); the snapshot sums
+all shards. Paths are not captured. Besides request/response counters, the
+snapshot exposes the active connection gauge, the async executor pending gauge,
+and the shed counter (503 responses from connection or executor overload).
+
+Sharding keeps per-request updates on the calling thread's own cache line
+instead of contending on a single global counter across event-loop engines.
+"""
+struct ServerMetrics <: AbstractTelemetry
+    shards :: Vector{_MetricsShard}
+end
+
+function ServerMetrics()
+    n = max(1, Threads.maxthreadid())
+    return ServerMetrics([_MetricsShard() for _ in 1:n])
+end
+
+@inline function _metrics_shard(m::ServerMetrics)::_MetricsShard
+    tid = Threads.threadid()
+    @inbounds return m.shards[clamp(tid, 1, length(m.shards))]
+end
+
 telemetry_capture_path(::ServerMetrics)::Bool = false
 
 telemetry_request!(m::ServerMetrics, ::UInt8, path, ::UInt8) =
-    (Threads.atomic_add!(m.requests, 1); nothing)
+    (Threads.atomic_add!(_metrics_shard(m).requests, 1); nothing)
 
 telemetry_read!(m::ServerMetrics, bytes::Int) =
-    (Threads.atomic_add!(m.bytes_in, bytes); nothing)
+    (Threads.atomic_add!(_metrics_shard(m).bytes_in, bytes); nothing)
 
 telemetry_exception!(m::ServerMetrics) =
-    (Threads.atomic_add!(m.exceptions, 1); nothing)
+    (Threads.atomic_add!(_metrics_shard(m).exceptions, 1); nothing)
 
 telemetry_connection!(m::ServerMetrics, delta::Int) =
-    (Threads.atomic_add!(m.active_connections, delta); nothing)
+    (Threads.atomic_add!(_metrics_shard(m).active_connections, delta); nothing)
 
 telemetry_pending!(m::ServerMetrics, delta::Int) =
-    (Threads.atomic_add!(m.pending, delta); nothing)
+    (Threads.atomic_add!(_metrics_shard(m).pending, delta); nothing)
 
 telemetry_shed!(m::ServerMetrics) =
-    (Threads.atomic_add!(m.shed, 1); nothing)
+    (Threads.atomic_add!(_metrics_shard(m).shed, 1); nothing)
 
-@inline function _status_bucket(m::ServerMetrics, status::Int)
-    100 <= status < 200 && return m.status_1xx
-    200 <= status < 300 && return m.status_2xx
-    300 <= status < 400 && return m.status_3xx
-    400 <= status < 500 && return m.status_4xx
-    500 <= status < 600 && return m.status_5xx
+@inline function _status_bucket(s::_MetricsShard, status::Int)
+    100 <= status < 200 && return s.status_1xx
+    200 <= status < 300 && return s.status_2xx
+    300 <= status < 400 && return s.status_3xx
+    400 <= status < 500 && return s.status_4xx
+    500 <= status < 600 && return s.status_5xx
     return nothing
 end
 
 function telemetry_response!(m::ServerMetrics, ::UInt8, path,
                              status::Int, bytes::Int, ::Float64)
-    Threads.atomic_add!(m.responses, 1)
-    Threads.atomic_add!(m.bytes_out, bytes)
-    bucket = _status_bucket(m, status)
+    s = _metrics_shard(m)
+    Threads.atomic_add!(s.responses, 1)
+    Threads.atomic_add!(s.bytes_out, bytes)
+    bucket = _status_bucket(s, status)
     bucket === nothing || Threads.atomic_add!(bucket, 1)
     return nothing
 end
 
-"""Consistent-enough snapshot of a [`ServerMetrics`](@ref) observer."""
+"""Consistent-enough snapshot of a [`ServerMetrics`](@ref) observer (sums all
+thread shards)."""
 function metrics_snapshot(m::ServerMetrics)::NamedTuple
-    return (requests           = m.requests[],
-            responses          = m.responses[],
-            status_1xx         = m.status_1xx[],
-            status_2xx         = m.status_2xx[],
-            status_3xx         = m.status_3xx[],
-            status_4xx         = m.status_4xx[],
-            status_5xx         = m.status_5xx[],
-            exceptions         = m.exceptions[],
-            bytes_in           = m.bytes_in[],
-            bytes_out          = m.bytes_out[],
-            active_connections = m.active_connections[],
-            pending            = m.pending[],
-            shed               = m.shed[])
+    requests = responses = status_1xx = status_2xx = status_3xx = 0
+    status_4xx = status_5xx = exceptions = bytes_in = bytes_out = 0
+    active_connections = pending = shed = 0
+    for s in m.shards
+        requests += s.requests[]
+        responses += s.responses[]
+        status_1xx += s.status_1xx[]
+        status_2xx += s.status_2xx[]
+        status_3xx += s.status_3xx[]
+        status_4xx += s.status_4xx[]
+        status_5xx += s.status_5xx[]
+        exceptions += s.exceptions[]
+        bytes_in += s.bytes_in[]
+        bytes_out += s.bytes_out[]
+        active_connections += s.active_connections[]
+        pending += s.pending[]
+        shed += s.shed[]
+    end
+    return (requests = requests,
+            responses = responses,
+            status_1xx = status_1xx,
+            status_2xx = status_2xx,
+            status_3xx = status_3xx,
+            status_4xx = status_4xx,
+            status_5xx = status_5xx,
+            exceptions = exceptions,
+            bytes_in = bytes_in,
+            bytes_out = bytes_out,
+            active_connections = active_connections,
+            pending = pending,
+            shed = shed)
 end
 
 const _HEX_DIGITS = UInt8['0','1','2','3','4','5','6','7',
                           '8','9','A','B','C','D','E','F']
 
 """
-Escape a value for a single-line access log field: printable ASCII is kept,
-`"`/`\\` are backslash-escaped, and every other byte (controls, DEL, non-ASCII)
-is written as `\\xHH`. Prevents log injection via request targets.
+Escape `value` into the reusable byte buffer `out` for a single-line access log
+field: printable ASCII is kept, `"`/`\\` are backslash-escaped, and every other
+byte (controls, DEL, non-ASCII) is written as `\\xHH`.
 """
-function _escape_log_field(value::AbstractString)::String
-    out = IOBuffer()
+function _escape_log_field!(out::Vector{UInt8}, value::AbstractString)::Vector{UInt8}
+    empty!(out)
+    sizehint!(out, ncodeunits(value))
     @inbounds for b in codeunits(value)
         if b == UInt8('"')
-            write(out, UInt8('\\')); write(out, UInt8('"'))
+            push!(out, UInt8('\\')); push!(out, UInt8('"'))
         elseif b == UInt8('\\')
-            write(out, UInt8('\\')); write(out, UInt8('\\'))
+            push!(out, UInt8('\\')); push!(out, UInt8('\\'))
         elseif 0x20 <= b <= 0x7e
-            write(out, b)
+            push!(out, b)
         else
-            write(out, UInt8('\\')); write(out, UInt8('x'))
-            write(out, _HEX_DIGITS[(b >> 4) + 1])
-            write(out, _HEX_DIGITS[(b & 0x0f) + 1])
+            push!(out, UInt8('\\')); push!(out, UInt8('x'))
+            push!(out, _HEX_DIGITS[(b >> 4) + 1])
+            push!(out, _HEX_DIGITS[(b & 0x0f) + 1])
         end
     end
-    return String(take!(out))
+    return out
+end
+
+"""
+Escape a value for a single-line access log field, returning an owned `String`.
+"""
+function _escape_log_field(value::AbstractString)::String
+    return String(_escape_log_field!(UInt8[], value))
 end
 
 """
@@ -181,29 +227,38 @@ One line per response:
 
     2026-09-26T07:13:25.123 "GET /hello" 200 123 0.532ms
 
-Writes are serialized with an internal lock, so it is safe to share across
-worker threads. `bytes` is the response size; `elapsed` spans from the first
-request byte to the response (for streams: to the end of the body). The
-request target is escaped (`"`, `\\`, control/non-ASCII bytes as `\\xHH`) so
-one response always produces exactly one log line.
+Writes are serialized with an internal lock and each line is assembled in a
+reusable buffer before a single `write`, so it is safe to share across worker
+threads and regions do not interleave with every other log line on `io`.
+`bytes` is the response size; `elapsed` spans from the first request byte to
+the response (for streams: to the end of the body). The request target is
+escaped (`"`, `\\`, control/non-ASCII bytes as `\\xHH`) so one response always
+produces exactly one log line.
 """
 struct AccessLog{I <: IO} <: AbstractTelemetry
     io   :: I
     lock :: ReentrantLock
+    buf  :: Vector{UInt8}
+    line :: IOBuffer
 end
 
-AccessLog(io::IO=stderr) = AccessLog(io, ReentrantLock())
+AccessLog(io::IO=stderr) = AccessLog(io, ReentrantLock(), UInt8[], IOBuffer())
 
 telemetry_capture_path(::AccessLog)::Bool = true
 telemetry_active(::AccessLog)::Bool = true
 
 function telemetry_response!(l::AccessLog, method::UInt8, path,
                              status::Int, bytes::Int, elapsed::Float64)
-    safe_path = _escape_log_field(path)
-    line = string(now(), " \"", Methods.to_string(method), " ", safe_path, "\" ",
-                  status, " ", bytes, " ", round(elapsed * 1000; digits=3), "ms")
     lock(l.lock) do
-        println(l.io, line)
+        safe_path = _escape_log_field!(l.buf, path)
+        line = l.line
+        truncate(line, 0)
+        seekstart(line)
+        print(line, now(), " \"", Methods.to_string(method), " ")
+        write(line, safe_path)
+        print(line, "\" ", status, " ", bytes, " ",
+              round(elapsed * 1000; digits=3), "ms\n")
+        write(l.io, @view line.data[1:line.size])
     end
     return nothing
 end

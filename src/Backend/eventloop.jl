@@ -21,6 +21,12 @@ writes flush before the engine is closed.
 The handler is responsible for interpreting events (accept → configure + read,
 read → parse + write, write → recycle or close).
 """
+@inline function _submit!(engine::Engine)::Nothing
+    status = submit!(engine)
+    status < 0 && error("Ciro: io_uring_submit failed with error $status")
+    return nothing
+end
+
 function run_eventloop!(handler::H, engine::Engine;
                         running::Threads.Atomic{Bool}=Threads.Atomic{Bool}(true),
                         batch_size::Int=64,
@@ -36,14 +42,14 @@ function run_eventloop!(handler::H, engine::Engine;
                 next === nothing && break
                 handler(next)
             end
-            submit!(engine)
+            _submit!(engine)
         end
 
         on_tick === nothing || on_tick()
 
         # `on_tick` may queue new operations (e.g. responses produced by worker
         # threads); submit them even when no completion arrived this iteration.
-        submit!(engine)
+        _submit!(engine)
 
         # Yield so the Julia scheduler can run other tasks (interrupts, GC,
         # test clients) on this thread. The 5ms wait timeout bounds latency.
@@ -62,10 +68,16 @@ the same port via SO_REUSEPORT). The kernel distributes connections across
 engines.
 
 The `handler_factory` is called once per thread as `handler_factory(engine, tid)`
-and must return a tuple `(handler, on_tick, drain)`, where `handler` is called
-for each `CompletionEvent`, `on_tick` (may be `nothing`) is called after every
-loop iteration, and `drain` (may be `nothing`) is polled instead of exiting once
-`running[]` is false — return `true` when shutdown is complete.
+and must return a tuple `(handler, on_tick, drain)` or
+`(handler, on_tick, drain, on_close)`, where `handler` is called for each
+`CompletionEvent`, `on_tick` (may be `nothing`) is called after every loop
+iteration, `drain` (may be `nothing`) is polled instead of exiting once
+`running[]` is false — return `true` when shutdown is complete — and `on_close`
+(optional, may be `nothing`) runs before the engine is closed (on both normal
+exit and fatal error). The hook receives the engine, must not mask the original
+error, and may call `close_engine!` itself to sequence ring teardown before
+releasing buffers that pending SQEs referenced; the driver still guarantees a
+final idempotent `close_engine!`.
 
 # Example
 ```julia
@@ -90,37 +102,63 @@ function run_eventloop_threaded!(handler_factory::F, port::Integer;
                                 host::AbstractString="0.0.0.0",
                                 backlog::Int=8192,
                                 running::Threads.Atomic{Bool}=Threads.Atomic{Bool}(true)) where {F}
-    @assert nthreads > 0 "Need at least 1 thread"
+    nthreads > 0 || throw(ArgumentError("nthreads must be positive"))
+    nthreads <= Threads.nthreads() ||
+        throw(ArgumentError("nthreads=$nthreads exceeds Julia threads=$(Threads.nthreads())"))
 
-    tasks = Vector{Task}(undef, nthreads)
-    for tid in 1:nthreads
-        tasks[tid] = Threads.@spawn begin
+    errors = Vector{Any}(undef, nthreads)
+    fill!(errors, nothing)
+    errlock = ReentrantLock()
+
+    # `:static` keeps each engine task on its own Julia thread across the
+    # loop's `yield()` points (plain `@spawn` tasks may migrate). Each engine
+    # owns its ring, pools and connection tables, so thread-per-core is a real
+    # invariant here, not just a scheduling hope.
+    Threads.@threads :static for tid in 1:nthreads
+        engine = nothing
+        on_close = nothing
+        try
             engine = init_engine(port; host, backlog, queue_depth)
             engine === nothing && error("[Thread $tid] Failed to init io_uring engine")
-
-            try
-                handler, on_tick, drain = handler_factory(engine, tid)
-                run_eventloop!(handler, engine; running, on_tick, drain)
-            finally
-                close_engine!(engine)
+            hooks = handler_factory(engine, tid)
+            if length(hooks) == 4
+                handler, on_tick, drain, on_close = hooks
+            elseif length(hooks) == 3
+                handler, on_tick, drain = hooks
+            else
+                error("[Thread $tid] handler_factory must return 3 or 4 values")
+            end
+            run_eventloop!(handler, engine; running, on_tick, drain)
+        catch err
+            lock(errlock) do
+                errors[tid] === nothing && (errors[tid] = err)
+            end
+            # Stop the sibling engines; they finish their drain and exit.
+            running[] = false
+        finally
+            if on_close !== nothing
+                try
+                    on_close(engine)
+                catch err
+                    lock(errlock) do
+                        errors[tid] === nothing && (errors[tid] = err)
+                    end
+                end
+            end
+            if engine !== nothing
+                try
+                    close_engine!(engine)
+                catch err
+                    lock(errlock) do
+                        errors[tid] === nothing && (errors[tid] = err)
+                    end
+                end
             end
         end
     end
 
-    # If a worker fails, stop the others and let them drain before propagating.
-    try
-        for t in tasks
-            wait(t)
-        end
-    catch
-        running[] = false
-        for t in tasks
-            try
-                wait(t)
-            catch
-            end
-        end
-        rethrow()
+    for err in errors
+        err === nothing || throw(err)
     end
     nothing
 end

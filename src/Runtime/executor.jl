@@ -20,12 +20,17 @@ counters for metrics and tests.
     queued jobs are drained with 503). `Server`'s `stream_timeout_ms` bounds
     streaming responses and `shutdown_timeout` bounds connection draining, not
     running handler tasks. Enforce timeouts inside handlers for external calls.
+
+!!! note
+    Handler code runs in the world age captured at `start!`. Redefining a
+    handler method while a server is running does not affect that server;
+    call `stop!` and `start!` again to pick up newly defined methods.
 """
-struct AsyncJob
-    handler :: Any
-    ctx     :: RequestContext
-    catcher :: Any
-    reply   :: Any
+struct AsyncJob{Ctx,Cat,Rep,H}
+    handler :: H
+    ctx     :: Ctx
+    catcher :: Cat
+    reply   :: Rep
 end
 
 mutable struct AsyncExecutor <: AbstractExecutor
@@ -79,7 +84,9 @@ function _start_async_executor!(ex::AsyncExecutor)
     ex.running[] && return ex
     jobs = _jobs_channel()
     ex.jobs = jobs
-    ex.pending[] = 0
+    # Do not reset `pending` here: a handler from a previous start! may still
+    # be running (stop_executor! does not await it) and will decrement it on
+    # completion; resetting would let that decrement drive the counter negative.
     ex.running[] = true
     ex.workers = [Threads.@spawn _async_worker(ex, jobs) for _ in 1:ex.nworkers]
     return ex
@@ -111,12 +118,26 @@ function stop_executor!(ex::AsyncExecutor)
         Threads.atomic_add!(ex.shed, 1)
         _telemetry_shed!(ex)
         try
+            # Replies are per-request callbacks and may be created after the
+            # worker task; invoke in the latest world.
             Base.invokelatest(reply, _shed_response())
         catch
         end
     end
     empty!(ex.workers)
     return ex
+end
+
+@noinline function _execute_job(job::AsyncJob{Ctx,Cat,Rep,H}) where {Ctx,Cat,Rep,H}
+    ctx = job.ctx
+    catcher = job.catcher
+    return try
+        r = job.handler(ctx)
+        # `Stream` is handed to the adapter, which frames chunks.
+        r isa Stream ? r : (r isa Response ? r : text(string(r)))
+    catch err
+        _safe_intercept(catcher, err, ctx.request)
+    end
 end
 
 function _async_worker(ex::AsyncExecutor, jobs::Channel)
@@ -126,25 +147,15 @@ function _async_worker(ex::AsyncExecutor, jobs::Channel)
         catch
             break
         end
-        handler = job.handler
-        ctx = job.ctx
-        catcher = job.catcher
-        reply = job.reply
         response = try
-            # Workers live across many `start!`/`stop!` cycles, so run user
-            # code in the latest world instead of the one captured at spawn.
-            r = Base.invokelatest(handler, ctx)
-            # `Stream` is handed to the adapter, which frames chunks.
-            r isa Stream ? r : (r isa Response ? r : text(string(r)))
-        catch err
-            Base.invokelatest(intercept, catcher,
-                              err isa Exception ? err : ErrorException(string(err)),
-                              ctx.request)
+            _execute_job(job)
+        catch
+            fail(500, "Internal Server Error")
         end
         Threads.atomic_sub!(ex.pending, 1)
         _telemetry_pending!(ex, -1)
         try
-            Base.invokelatest(reply, response)
+            Base.invokelatest(job.reply, response)
         catch
         end
     end
@@ -170,21 +181,24 @@ function _submit_async!(ex::AsyncExecutor, catcher, handler, ctx::RequestContext
         reply(_shed_response())
         return false
     end
+    # Publish the pending gauge before the job can be taken and completed by
+    # a worker, so the worker's `-1` cannot precede this `+1`.
+    _telemetry_pending!(ex, 1)
     try
         put!(ex.jobs, AsyncJob(handler, ctx, catcher, reply))
     catch err
-        err isa InvalidStateException || rethrow()
         Threads.atomic_sub!(ex.pending, 1)
+        _telemetry_pending!(ex, -1)
+        err isa InvalidStateException || rethrow()
         Threads.atomic_add!(ex.shed, 1)
         _telemetry_shed!(ex)
         reply(_shed_response())
         return false
     end
-    _telemetry_pending!(ex, 1)
     return true
 end
 
-# Application/FakeTransport drives executors synchronously; async needs the
-# adapter callback path (Server), so fail loudly instead of silently blocking.
+# Async execution needs the callback path (`dispatch_async` via `Server`), so
+# fail loudly instead of silently blocking a synchronous dispatch call.
 execute!(::AsyncExecutor, endpoint, ctx::RequestContext) =
-    error("AsyncExecutor requires the callback dispatch path; use Server (or SyncExecutor with Application)")
+    error("AsyncExecutor requires the callback dispatch path; use Server")

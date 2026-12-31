@@ -1,6 +1,6 @@
 using Test
 using Ciro
-using Ciro.Runtime: Application, dispatch
+using Ciro.Runtime: dispatch
 
 @testset "Streaming" begin
 
@@ -26,6 +26,9 @@ using Ciro.Runtime: Application, dispatch
         @test ("Cache-Control" => "no-cache") in e.headers
 
         @test_throws ArgumentError Stream(() -> nothing; headers=["X" => "a\r\nB: b"])
+        @test_throws ArgumentError Stream(() -> nothing; status=99)
+        @test_throws ArgumentError stream(() -> nothing; status=600)
+        @test_throws ArgumentError sse(() -> nothing; status=99)
         @test_throws ArgumentError Stream(() -> nothing; headers=["Content-Length" => "1",
                                                                    "Content-Length" => "2"])
         @test_throws ArgumentError Stream(() -> nothing; headers=["Transfer-Encoding" => "chunked"])
@@ -39,8 +42,8 @@ using Ciro.Runtime: Application, dispatch
         get!(router, "/s", _ -> stream() do w
             write(w, "x")
         end)
-        app = Application(; router)
-        @test dispatch(app, Request("GET", "/s")).status == 500
+        resp = dispatch(router, SyncExecutor(), DefaultCatcher(), Request("GET", "/s"))
+        @test resp.status == 500
     end
 
     @testset "SSE framing" begin
@@ -70,6 +73,12 @@ using Ciro.Runtime: Application, dispatch
         emit() = sender("tick"; event="tick", id="1", retry=1000)
         emit(); emit()
         @test (@allocated emit()) <= 128
+
+        # CR/LF/NUL cannot inject extra SSE fields or comments.
+        @test_throws ArgumentError sender("x"; event="a\nb")
+        @test_throws ArgumentError sender("x"; id="a\rb")
+        @test_throws ArgumentError sender("x"; event="a\0b")
+        @test_throws ArgumentError sse_comment(sender, "a\nb")
     end
 
     @testset "StreamWriter contract" begin
@@ -197,5 +206,18 @@ using Ciro.Runtime: Application, dispatch
         @test count("Connection: close", head) == 1
         @test !occursin("keep-alive", head)
         @test occursin("X-Test: 1", head)
+
+        # 205 streaming heads never carry content or chunked framing.
+        n = Ciro.HTTP.serialize_head!(buf, 205, Pair{String,String}[], true, false)
+        head = String(buf[1:n])
+        @test startswith(head, "HTTP/1.1 205 Reset Content\r\n")
+        @test occursin("Content-Length: 0\r\n", head)
+        @test !occursin("Transfer-Encoding", head)
+        @test endswith(head, "\r\n\r\n")
+        n = Ciro.HTTP.serialize_head!(buf, 205, ["Content-Length" => "0"], false, false)
+        head = String(buf[1:n])
+        @test count("Content-Length", head) == 1
+        @test_throws ArgumentError Ciro.HTTP.serialize_head!(
+            buf, 205, ["Content-Length" => "5"], false, false)
     end
 end

@@ -1,0 +1,9 @@
+reviewers:
+  - AbrJA
+
+language:
+  docker_run_options: "--security-opt seccomp=unconfined"
+
+framework:
+  github: AbrJA/Ciro.jl
+  version: 0.1.0

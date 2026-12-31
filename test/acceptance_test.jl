@@ -20,7 +20,7 @@ Ciro.Interface.log!(l::AcceptanceLogger, level::Severity, msg::String) =
         push!(l.messages, (level, msg))
     end; nothing)
 
-const _LIB_OK = Sys.islinux() && isfile(Ciro.Backend._LIB)
+const _LIB_OK = Sys.islinux() && Ciro.Backend._LIB_AVAILABLE[]
 
 if !_LIB_OK
     @info "Skipping wire acceptance tests" linux=Sys.islinux() lib_available=_LIB_OK
@@ -50,13 +50,18 @@ mutable struct TestClient
     fd::Cint
 end
 
-function TestClient(port::Integer; timeout::Float64=2.0)
+function TestClient(port::Integer; timeout::Float64=2.0, rcvbuf::Int=0)
     fd = ccall(:socket, Cint, (Cint, Cint, Cint), _AF_INET, _SOCK_STREAM, 0)
     fd < 0 && error("socket() failed")
     tv = _TimeVal(Clong(floor(Int, timeout)), Clong(round(Int, (timeout - floor(timeout)) * 1e6)))
     for opt in (_SO_RCVTIMEO, _SO_SNDTIMEO)
         ccall(:setsockopt, Cint, (Cint, Cint, Cint, Ref{_TimeVal}, UInt32),
               fd, _SOL_SOCKET, opt, tv, UInt32(sizeof(_TimeVal)))
+    end
+    if rcvbuf > 0
+        sz = Ref{Cint}(Cint(rcvbuf))
+        ccall(:setsockopt, Cint, (Cint, Cint, Cint, Ref{Cint}, UInt32),
+              fd, _SOL_SOCKET, Cint(8), sz, UInt32(sizeof(Cint)))   # SO_RCVBUF
     end
     addr = _SockAddrIn(UInt16(_AF_INET),   # sin_family is host byte order
                        ccall(:htons, UInt16, (UInt16,), UInt16(port)),
@@ -76,6 +81,23 @@ function _close(c::TestClient)
     return nothing
 end
 
+struct _Linger
+    onoff::Cint
+    linger::Cint
+end
+
+"""Close with SO_LINGER=0 so the peer sees an RST instead of an orderly FIN."""
+function _close_rst(c::TestClient)
+    if c.fd >= 0
+        opt = Ref(_Linger(Cint(1), Cint(0)))
+        ccall(:setsockopt, Cint, (Cint, Cint, Cint, Ref{_Linger}, UInt32),
+              c.fd, _SOL_SOCKET, Cint(13), opt, UInt32(sizeof(_Linger)))
+        ccall(:close, Cint, (Cint,), c.fd)
+    end
+    c.fd = -1
+    return nothing
+end
+
 function _send(c::TestClient, data::AbstractString)
     bytes = Vector{UInt8}(codeunits(data))
     off = 0
@@ -86,6 +108,16 @@ function _send(c::TestClient, data::AbstractString)
         off += Int(n)
     end
     return nothing
+end
+
+"""Non-blocking recv: returns `(nread, errno)`; `nread == -1` with EAGAIN
+(11) means the connection is still open and has no data ready."""
+function _try_recv(c::TestClient)
+    buf = Vector{UInt8}(undef, 1)
+    r = ccall(:recv, Cssize_t, (Cint, Ptr{UInt8}, Csize_t, Cint),
+              c.fd, pointer(buf), Csize_t(1), Cint(0x40))   # MSG_DONTWAIT (Linux)
+    err = r < 0 ? unsafe_load(ccall(:__errno_location, Ptr{Cint}, ())) : 0
+    return Int(r), Int(err)
 end
 
 """Receive up to `n` bytes; returns short data on timeout or peer close."""
@@ -249,6 +281,11 @@ get!(router, "/hello", _ -> text("hello"))
 get!(router, "/head", _ -> text("content"))
 get!(router, "/num", _ -> 42)
 post!(router, "/echo", ctx -> text(body(ctx)))
+get!(router, "/bad-response", _ -> Response(200, ("Content-Length" => "5",), "hi"))
+get!(router, "/close", _ -> Response(200, ("Connection" => "close",), "bye"))
+get!(router, "/stream-close", _ -> stream(; headers=["Connection" => "close"]) do w
+    write(w, "bye")
+end)
 get!(router, "/inject", _ -> redirect("/x\r\nX-Injected: yes"))
 get!(router, "/nocontent", _ -> Response(204, (), ""))
 get!(router, "/notmodified", _ -> Response(304, (), ""))
@@ -270,6 +307,12 @@ end)
 get!(router, "/stream-cl", _ -> stream(; headers=["Content-Length" => "5"]) do w
     write(w, "hello")
 end)
+get!(router, "/stream-slow", _ -> stream() do w
+    write(w, "one\n")
+    sleep(0.15)
+    write(w, "two\n")
+end)
+get!(router, "/huge", _ -> text(repeat("x", 8_000_000)))
 get!(router, "/forever", _ -> stream() do w
     while true
         write(w, "tick")
@@ -363,6 +406,43 @@ end
                 @test startswith(roundtrip(port, "GET /hello HTTP/1.1\r\nHost: a b\r\nConnection: close\r\n\r\n"),
                                  "HTTP/1.1 400")
 
+                # Validation rejections with known framing drain the body
+                # before closing (no RST while the client is still uploading).
+                for (hdr, body) in (
+                    ("Content-Length: 10\r\n\r\n", "0123456789"),
+                    ("Transfer-Encoding: chunked\r\n\r\n", "5\r\nhello\r\n0\r\n\r\n"),
+                )
+                    c = TestClient(port; timeout=5.0)
+                    try
+                        _send(c, "POST /echo HTTP/1.1\r\nHost: a b\r\n" * hdr)
+                        resp = read_response(c)
+                        @test startswith(resp, "HTTP/1.1 400")
+                        sleep(0.05)
+                        n, err = _try_recv(c)
+                        @test n == -1 && err == 11   # EAGAIN: open, draining
+
+                        _send(c, body)
+                        saw_eof = false
+                        reset_err = 0
+                        for _ in 1:100
+                            n, err = _try_recv(c)
+                            if n == 0
+                                saw_eof = true
+                                break
+                            elseif n == -1 && err == 11
+                                sleep(0.02)
+                            elseif n == -1
+                                reset_err = err
+                                break
+                            end
+                        end
+                        @test saw_eof
+                        @test reset_err == 0
+                    finally
+                        _close(c)
+                    end
+                end
+
                 # absolute-form request target (RFC 9112 §3.2.2)
                 r = roundtrip(port, "GET http://example.com/hello?x=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
                 @test startswith(r, "HTTP/1.1 200")
@@ -374,8 +454,10 @@ end
                     "GET http://example.com/hello HTTP/1.1\r\nHost: EXAMPLE.COM\r\nConnection: close\r\n\r\n"),
                     "HTTP/1.1 200")
 
-                # fragments are not allowed in request-target
+                # fragments and other malformed request-target forms are rejected
                 @test startswith(roundtrip(port, "GET /hello#frag HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 400")
+                @test startswith(roundtrip(port, "GET not-a-target HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
                                  "HTTP/1.1 400")
 
                 # asterisk-form (RFC 9112 §3.2.4)
@@ -388,8 +470,22 @@ end
                 # unknown / unimplemented methods -> 501 (RFC 9110 §9.1)
                 @test startswith(roundtrip(port, "TRACE /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
                                  "HTTP/1.1 501")
+                # A method sharing a prefix with a known one is still unknown.
+                @test startswith(roundtrip(port, "GEX /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 501")
                 @test startswith(roundtrip(port, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
                                  "HTTP/1.1 501")
+
+                # Request field values reject CTLs other than HTAB (RFC 9110 §5.5).
+                for bad in ("\x00", "\x01", "\x7f")
+                    @test startswith(roundtrip(port,
+                        "GET /hello HTTP/1.1\r\nHost: x\r\nX-Bad: a" * bad *
+                        "b\r\nConnection: close\r\n\r\n"),
+                        "HTTP/1.1 400")
+                end
+                @test startswith(roundtrip(port,
+                    "GET /hello HTTP/1.1\r\nHost: x\r\nX-Ok: a\tb\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 200")
 
                 # Transfer-Encoding validation (RFC 9112 §6.1/§6.3)
                 @test startswith(roundtrip(port,
@@ -449,6 +545,30 @@ end
                     @test startswith(read_response(c10), "HTTP/1.1 200")
                 finally
                     _close(c10)
+                end
+
+                # A handler-supplied Connection: close is honored by the server.
+                cclose = TestClient(port)
+                try
+                    _send(cclose, "GET /close HTTP/1.1\r\nHost: x\r\n\r\n")
+                    rclose = read_response(cclose)
+                    @test startswith(rclose, "HTTP/1.1 200")
+                    @test occursin("Connection: close", rclose)
+                    saw_eof = false
+                    for _ in 1:100
+                        n, err = _try_recv(cclose)
+                        if n == 0
+                            saw_eof = true
+                            break
+                        elseif n == -1 && err == 11
+                            sleep(0.01)
+                        else
+                            break
+                        end
+                    end
+                    @test saw_eof
+                finally
+                    _close(cclose)
                 end
             end
 
@@ -540,6 +660,16 @@ end
                 @test endswith(resp, "12345")
             end
 
+            @testset "invalid response serialization is contained" begin
+                r = roundtrip(port,
+                    "GET /bad-response HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                @test startswith(r, "HTTP/1.1 500")
+                @test occursin("Connection: close", r)
+                @test startswith(roundtrip(port,
+                    "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                    "HTTP/1.1 200")
+            end
+
             @testset "malformed framing rejected" begin
                 # obs-fold continuation lines must not be silently re-framed
                 @test startswith(roundtrip(port,
@@ -596,6 +726,35 @@ end
                     r2 = read_response(c)
                     @test startswith(r1, "HTTP/1.1 200") && endswith(r1, "hi")
                     @test startswith(r2, "HTTP/1.1 200") && occursin("hello", r2)
+                finally
+                    _close(c)
+                end
+
+                # Trailers are consumed before the next pipelined request.
+                c = TestClient(port)
+                try
+                    _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" *
+                             "2\r\nhi\r\n0\r\nX-Trailer: v\r\n\r\n" *
+                             "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    r1 = read_response(c)
+                    r2 = read_response(c)
+                    @test startswith(r1, "HTTP/1.1 200") && endswith(r1, "hi")
+                    @test startswith(r2, "HTTP/1.1 200") && occursin("hello", r2)
+                finally
+                    _close(c)
+                end
+
+                # An incomplete trailer section must not dispatch early.
+                c = TestClient(port)
+                try
+                    _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n" *
+                             "Connection: close\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: v\r\n")
+                    sleep(0.15)
+                    @test _try_recv(c)[1] == -1
+                    _send(c, "\r\n")
+                    resp = read_response(c)
+                    @test startswith(resp, "HTTP/1.1 200")
+                    @test endswith(resp, "abc")
                 finally
                     _close(c)
                 end
@@ -731,6 +890,27 @@ end
                 @test _fd_count() - before <= 5
             end
 
+            @testset "abrupt partial clients do not leak state" begin
+                GC.gc()
+                before = _fd_count()
+                for _ in 1:25
+                    # Full request answered while the peer resets without reading.
+                    c = TestClient(port)
+                    _send(c, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+                    _close_rst(c)
+                    # Partial body still pending when the peer resets.
+                    c2 = TestClient(port)
+                    _send(c2, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc")
+                    _close_rst(c2)
+                end
+                sleep(0.3)   # let reset completions drain
+                @test startswith(roundtrip(port, "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                                 "HTTP/1.1 200")
+                sleep(0.2)
+                GC.gc()
+                @test _fd_count() - before <= 5
+            end
+
             @testset "limits and timeouts" begin
                 limited_port = port + 1
                 limited = _start_server(limited_port;
@@ -760,12 +940,148 @@ end
                             "HTTP/1.1 413")
                     end
 
+                    @testset "early 413 drains upload without reset" begin
+                        c = TestClient(limited_port; timeout=5.0)
+                        try
+                            _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n")
+                            resp = read_response(c)
+                            @test startswith(resp, "HTTP/1.1 413")
+                            @test occursin("Connection: close", resp)
+
+                            # Declared body is still pending: the server must
+                            # keep draining instead of closing/resetting now.
+                            sleep(0.15)
+                            n, err = _try_recv(c)
+                            @test n == -1 && err == 11   # EAGAIN: open, no data
+
+                            _send(c, repeat("a", 1000))
+                            saw_eof = false
+                            reset_err = 0
+                            for _ in 1:100
+                                n, err = _try_recv(c)
+                                if n == 0
+                                    saw_eof = true
+                                    break
+                                elseif n == -1 && err == 11
+                                    sleep(0.02)
+                                elseif n == -1
+                                    reset_err = err
+                                    break
+                                end
+                            end
+                            @test saw_eof
+                            @test reset_err == 0   # clean EOF, not ECONNRESET
+                        finally
+                            _close(c)
+                        end
+                    end
+
+                    @testset "early 431 drains declared body without reset" begin
+                        c = TestClient(limited_port; timeout=5.0)
+                        try
+                            _send(c, "GET / HTTP/1.1\r\nHost: x\r\n" *
+                                     "X-Big: " * "a"^1100 * "\r\nContent-Length: 5\r\n\r\n")
+                            resp = read_response(c)
+                            @test startswith(resp, "HTTP/1.1 431")
+                            n, err = _try_recv(c)
+                            @test n == -1 && err == 11   # open, draining
+
+                            _send(c, "hello")
+                            saw_eof = false
+                            reset_err = 0
+                            for _ in 1:100
+                                n, err = _try_recv(c)
+                                if n == 0
+                                    saw_eof = true
+                                    break
+                                elseif n == -1 && err == 11
+                                    sleep(0.02)
+                                elseif n == -1
+                                    reset_err = err
+                                    break
+                                end
+                            end
+                            @test saw_eof
+                            @test reset_err == 0
+                        finally
+                            _close(c)
+                        end
+                    end
+
                     @testset "413 chunked body limit" begin
                         chunk = repeat("a", 50)   # 0x32 bytes; two chunks exceed max_body_size=64
                         resp = roundtrip(limited_port,
                             "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" *
                             "32\r\n" * chunk * "\r\n32\r\n" * chunk * "\r\n0\r\n\r\n")
                         @test startswith(resp, "HTTP/1.1 413")
+                    end
+
+                    @testset "early 413 drains chunked upload without reset" begin
+                        c = TestClient(limited_port; timeout=5.0)
+                        try
+                            _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" *
+                                     "50\r\n" * repeat("a", 80))
+                            resp = read_response(c)
+                            @test startswith(resp, "HTTP/1.1 413")
+                            @test occursin("Connection: close", resp)
+
+                            # Remaining chunk framing is still pending: the
+                            # server must keep the socket open and drain instead
+                            # of closing/resetting mid-upload.
+                            sleep(0.15)
+                            n, err = _try_recv(c)
+                            @test n == -1 && err == 11   # EAGAIN: open, no data
+
+                            _send(c, "\r\n0\r\n\r\n")
+                            saw_eof = false
+                            reset_err = 0
+                            for _ in 1:100
+                                n, err = _try_recv(c)
+                                if n == 0
+                                    saw_eof = true
+                                    break
+                                elseif n == -1 && err == 11
+                                    sleep(0.02)
+                                elseif n == -1
+                                    reset_err = err
+                                    break
+                                end
+                            end
+                            @test saw_eof
+                            @test reset_err == 0   # clean EOF, not ECONNRESET
+                        finally
+                            _close(c)
+                        end
+                    end
+
+                    @testset "chunked rejection drain is bounded by body timeout" begin
+                        c = TestClient(limited_port; timeout=5.0)
+                        try
+                            _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" *
+                                     "50\r\n" * repeat("a", 80))
+                            @test startswith(read_response(c), "HTTP/1.1 413")
+
+                            # The client never finishes the chunked message:
+                            # body_timeout_ms closes the draining connection.
+                            saw_close = false
+                            reset_err = 0
+                            for _ in 1:150
+                                n, err = _try_recv(c)
+                                if n == 0
+                                    saw_close = true
+                                    break
+                                elseif n == -1 && err == 11
+                                    sleep(0.02)
+                                elseif n == -1
+                                    reset_err = err
+                                    break
+                                end
+                            end
+                            @test saw_close
+                            @test reset_err == 0
+                        finally
+                            _close(c)
+                        end
                     end
 
                     @testset "Expect: 100-continue with a final 413" begin
@@ -989,6 +1305,35 @@ end
                             _close(c)
                         end
 
+                        # Synchronous early answers from an async executor (404)
+                        # keep the connection usable for the next request.
+                        c = TestClient(async_port; timeout=10.0)
+                        try
+                            _send(c, "GET /missing HTTP/1.1\r\nHost: x\r\n\r\n")
+                            @test startswith(read_response(c), "HTTP/1.1 404")
+                            _send(c, "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                            @test startswith(read_response(c), "HTTP/1.1 200")
+                        finally
+                            _close(c)
+                        end
+
+                        # Repeated chunked requests on one keep-alive connection
+                        # reset the decoder between messages.
+                        c = TestClient(async_port; timeout=10.0)
+                        try
+                            _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\n" *
+                                     "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+                            r1 = read_response(c)
+                            _send(c, "POST /echo HTTP/1.1\r\nHost: x\r\n" *
+                                     "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n" *
+                                     "5\r\nworld\r\n0\r\n\r\n")
+                            r2 = read_response(c)
+                            @test startswith(r1, "HTTP/1.1 200") && endswith(r1, "hello")
+                            @test startswith(r2, "HTTP/1.1 200") && endswith(r2, "world")
+                        finally
+                            _close(c)
+                        end
+
                         # Chunked streaming: incremental body, chunked framing.
                         c = TestClient(async_port; timeout=10.0)
                         try
@@ -1022,6 +1367,30 @@ end
                             @test occursin("Content-Length: 5", hs)
                             @test !occursin("chunked", hs)
                             @test String(copy(_recv(c, 5))) == "hello"
+                        finally
+                            _close(c)
+                        end
+
+                        # A stream header Connection: close closes after the stream.
+                        c = TestClient(async_port; timeout=10.0)
+                        try
+                            _send(c, "GET /stream-close HTTP/1.1\r\nHost: x\r\n\r\n")
+                            hs = String(copy(_recv_until_headers(c)))
+                            @test occursin("Connection: close", hs)
+                            @test _read_chunked_body(c) == "bye"
+                            saw_eof = false
+                            for _ in 1:100
+                                n, err = _try_recv(c)
+                                if n == 0
+                                    saw_eof = true
+                                    break
+                                elseif n == -1 && err == 11
+                                    sleep(0.01)
+                                else
+                                    break
+                                end
+                            end
+                            @test saw_eof
                         finally
                             _close(c)
                         end
@@ -1359,6 +1728,73 @@ end
                 end
             end
 
+            @testset "sync handler time is not bounded by header timeout" begin
+                slowp = port + 18
+                sslow = _start_server(slowp; threads=2,
+                    extra=", header_timeout_ms=100, backend=:sockets")
+                try
+                    _wait_ready(slowp)
+                    resp = roundtrip(slowp,
+                        "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+                        timeout=5.0)
+                    @test resp !== nothing && startswith(resp, "HTTP/1.1 200") &&
+                          endswith(resp, "slow")
+                finally
+                    _kill_server(sslow)
+                end
+            end
+
+            @testset "write_timeout_ms (both backends)" begin
+                for backend in (:uring, :sockets)
+                    wp = port + (backend === :uring ? 14 : 15)
+                    ws = _start_server(wp; threads=4,
+                        extra=", write_timeout_ms=100, executor=AsyncExecutor(worker_threads=2, max_pending=8), backend=:$backend")
+                    try
+                        _wait_ready(wp)
+
+                        # Streaming is governed by stream_timeout_ms, not
+                        # write_timeout_ms: a slow stream still completes.
+                        c = TestClient(wp; timeout=5.0)
+                        try
+                            _send(c, "GET /stream-slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                            hs = String(copy(_recv_until_headers(c)))
+                            @test startswith(hs, "HTTP/1.1 200")
+                            @test _read_chunked_body(c) == "one\ntwo\n"
+                        finally
+                            _close(c)
+                        end
+
+                        # Warm the huge-response route so JIT compilation cannot
+                        # consume the client's sleep window before the write starts.
+                        warm = TestClient(wp; timeout=5.0)
+                        try
+                            _send(warm, "GET /huge HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                            @test length(_recv(warm, 9_000_000)) > 8_000_000
+                        finally
+                            _close(warm)
+                        end
+
+                        # A response blocked on a non-reading client is cut by
+                        # write_timeout_ms; the server keeps serving others.
+                        slow = TestClient(wp; timeout=2.0, rcvbuf=4096)
+                        try
+                            _send(slow, "GET /huge HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                            sleep(0.6)
+                            got = _recv(slow, 9_000_000)
+                            @test length(got) < 8_000_000
+                            resp = roundtrip(wp,
+                                "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+                                timeout=5.0)
+                            @test resp !== nothing && startswith(resp, "HTTP/1.1 200")
+                        finally
+                            _close(slow)
+                        end
+                    finally
+                        _kill_server(ws)
+                    end
+                end
+            end
+
             @testset "max_connections shedding (both backends)" begin
                 for backend in (:uring, :sockets)
                     cap_port = port + (backend === :uring ? 10 : 11)
@@ -1436,6 +1872,8 @@ end
         r = req("GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         @test startswith(r, "HTTP/1.1 200")
         @test occursin("hello", r)
+        @test startswith(req("GET /bad-response HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                         "HTTP/1.1 500")
         @test startswith(req("GET /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
                          "HTTP/1.1 404")
         r405 = req("DELETE /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -1451,12 +1889,16 @@ end
         @test occursin("hello", r)
         @test startswith(req("GET /hello#frag HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
                          "HTTP/1.1 400")
+        @test startswith(req("GET not-a-target HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                         "HTTP/1.1 400")
         r = req("OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         @test startswith(r, "HTTP/1.1 200")
         @test occursin("Allow:", r)
         @test startswith(req("GET * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
                          "HTTP/1.1 400")
         @test startswith(req("TRACE /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+                         "HTTP/1.1 501")
+        @test startswith(req("GEX /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
                          "HTTP/1.1 501")
         @test startswith(req("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"),
                          "HTTP/1.1 501")

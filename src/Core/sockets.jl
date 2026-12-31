@@ -3,6 +3,7 @@
 # Dicts without locks.
 
 const _SocketsConn = HTTPConn{Sockets.TCPSocket}
+const _SOCKETS_READ_CHUNK = 8192
 
 mutable struct SocketsEntry
     sock     :: Sockets.TCPSocket
@@ -10,6 +11,7 @@ mutable struct SocketsEntry
     released :: Bool
     reply    :: Channel{_OutboundMsg{_SocketsConn}}  # async replies/chunks; closed to wake the task
     wbuf     :: Vector{UInt8}       # per-connection response scratch
+    rbuf     :: Vector{UInt8}       # per-connection read scratch (reused)
 end
 
 mutable struct SocketsIO{S <: Server} <: AbstractIO
@@ -19,6 +21,7 @@ mutable struct SocketsIO{S <: Server} <: AbstractIO
     states   :: Dict{UInt64, HTTPConn{Sockets.TCPSocket}}
     entries  :: Dict{UInt64, SocketsEntry}
     free     :: Vector{HTTPConn{Sockets.TCPSocket}}
+    scratch  :: Vector{HTTPConn{Sockets.TCPSocket}}  # sweep snapshot scratch
     stop_time:: Float64
 end
 
@@ -26,11 +29,22 @@ function SocketsIO(server::S, listener::Sockets.TCPServer) where {S <: Server}
     cfg = HTTPConfig(server.config.max_header_bytes, server.config.max_body_size,
                      server.config.header_timeout_ms, server.config.body_timeout_ms,
                      server.config.idle_timeout_ms, server.config.max_headers,
-                     server.config.stream_timeout_ms)
+                     server.config.stream_timeout_ms, server.config.write_timeout_ms)
     return SocketsIO{S}(server, listener, cfg,
                         Dict{UInt64, HTTPConn{Sockets.TCPSocket}}(),
                         Dict{UInt64, SocketsEntry}(),
+                        HTTPConn{Sockets.TCPSocket}[],
                         HTTPConn{Sockets.TCPSocket}[], 0.0)
+end
+
+"""Copy live connection states into the reusable sweep scratch; retiring a
+connection mutates `io.states`, so sweeps cannot iterate it directly."""
+function _sockets_snapshot!(io::SocketsIO)
+    empty!(io.scratch)
+    for (_, st) in io.states
+        push!(io.scratch, st)
+    end
+    return io.scratch
 end
 
 # AbstractIO implementation
@@ -40,7 +54,7 @@ io_running(io::SocketsIO)::Bool = io.server.runtime.running[]
 io_acquire_buffer(io::SocketsIO, st::HTTPConn) =
     io.entries[objectid(st.handle)].wbuf
 
-# The connection task is already blocked in `readavailable`; arming is a no-op.
+# The connection task waits in `wait_readnb`; arming a read is a no-op.
 function io_read(::SocketsIO, st::HTTPConn)::Int
     st.inflight = :read
     return 0
@@ -49,16 +63,37 @@ end
 function io_write(io::SocketsIO, st::HTTPConn, buf::Vector{UInt8}, len::Int)::Int
     entry = get(io.entries, objectid(st.handle), nothing)
     entry === nothing && return -1
+    # Mark the write in flight before yielding inside libuv so sweep/drain
+    # retire cleanly (shutdown/close the socket to abort) instead of
+    # finalizing early.
+    st.inflight = :write
     try
         written = write(entry.sock, view(buf, 1:len))
-        written == len || return -1
+        if written != len
+            st.inflight = :none
+            return -1
+        end
         flush(entry.sock)
     catch
+        st.inflight = :none
         return -1
     end
     entry.wrote = len
-    st.inflight = :write
     return 0
+end
+
+"""Shut down the OS socket under a wedged libuv write: `close(::TCPSocket)`
+waits for in-flight writes (and blocks acquiring the socket lock), while
+`shutdown` makes the pending write fail so the event loop stays responsive."""
+@inline function _shutdown_socket!(sock::Sockets.TCPSocket)
+    fd = Base._fd(sock)   # public Sockets.fd is missing on Julia 1.10
+    @static if Sys.iswindows()
+        ccall((:shutdown, "ws2_32"), Cint,
+              (Base.Libc.WindowsRawSocket, Cint), fd, Cint(2))
+    else
+        ccall(:shutdown, Cint, (Cint, Cint), Cint(reinterpret(Cint, fd)), Cint(2))
+    end
+    return nothing
 end
 
 # The write already happened synchronously; completion is a no-op.
@@ -70,7 +105,18 @@ io_close(io::SocketsIO, st::HTTPConn)    = (_sockets_close(io, st); nothing)
 function _sockets_close(io::SocketsIO, st::HTTPConn)
     entry = get(io.entries, objectid(st.handle), nothing)
     entry === nothing && return
-    isopen(entry.sock) && close(entry.sock)
+    if isopen(entry.sock)
+        if st.inflight == :write
+            try
+                _shutdown_socket!(entry.sock)
+            catch
+            end
+        end
+        try
+            close(entry.sock)
+        catch
+        end
+    end
     # Close the channel first so late workers fail their put! instead of
     # enqueueing into a channel nobody will drain; then fail any stream acks
     # already buffered so blocked workers wake up.
@@ -136,9 +182,15 @@ function io_dispatch_async(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket}, req::
                 end
             end
         end
-        dispatch_async(io.server.router, io.server.executor, _catcher(io),
-                       req, reply, st.captures, st.route)
-        return true
+        deferred = dispatch_async(io.server.router, io.server.executor, _catcher(io),
+                                  req, reply, st.captures, st.route)
+        if !deferred && isready(entry.reply)
+            # dispatch_async answered synchronously (early 404/405/501 or
+            # shed): deliver it now instead of leaving it for an await phase
+            # that this request will never enter.
+            _sockets_deliver(io, st, take!(entry.reply))
+        end
+        return deferred
     end
     http_deliver_response(io, st, io_dispatch(io, req, st.captures, st.route))
     return false
@@ -169,15 +221,19 @@ function _sockets_connection(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket},
                 # completes it and acks the worker.
                 _sockets_deliver(io, st, take!(entry.reply))
             elseif st.phase != :awaiting
-                data = try
-                    readavailable(entry.sock)
+                buf = entry.rbuf
+                nread = try
+                    Base.wait_readnb(entry.sock, 1)
+                    avail = bytesavailable(entry.sock)
+                    avail <= 0 ? 0 :
+                        readbytes!(entry.sock, buf, min(avail, length(buf)))
                 catch
                     break
                 end
-                isempty(data) && break
+                nread == 0 && break
 
                 st.inflight = :none
-                http_on_read(io, st, pointer(data), length(data))
+                GC.@preserve buf http_on_read(io, st, pointer(buf), nread)
             end
 
             # A handler may run on a worker thread; wait for its reply before
@@ -198,7 +254,7 @@ function _sockets_connection(io::SocketsIO, st::HTTPConn{Sockets.TCPSocket},
         end
     catch err
         if io.server.runtime.running[]
-            log!(io.server.logger, Warn,
+            _safe_log!(io.server.logger, Warn,
                  "sockets connection error: $(sprint(showerror, err))")
         end
     finally
@@ -242,7 +298,8 @@ function _sockets_accept_loop(io::SocketsIO)
 
         id = objectid(sock)
         entry = SocketsEntry(sock, 0, false,
-                             Channel{_OutboundMsg{_SocketsConn}}(1), UInt8[])
+                             Channel{_OutboundMsg{_SocketsConn}}(1), UInt8[],
+                             Vector{UInt8}(undef, _SOCKETS_READ_CHUNK))
         io.states[id] = st
         io.entries[id] = entry
         @async _sockets_connection(io, st, entry)
@@ -255,7 +312,7 @@ connection, and waits for release (forced after `shutdown_timeout`)."""
 function _sockets_drain_loop(io::SocketsIO)
     while io.server.runtime.running[]
         now = time()
-        for (_, st) in collect(io.states)
+        for st in _sockets_snapshot!(io)
             (st.retired || !http_expired(st, now)) || http_retire(io, st)
         end
         sleep(0.1)
@@ -268,13 +325,13 @@ function _sockets_drain_loop(io::SocketsIO)
     # Retire everything except handlers/streams still running on an async
     # executor; those get until the deadline to report back.
     while !isempty(io.states) && time() < deadline
-        for (_, st) in collect(io.states)
+        for st in _sockets_snapshot!(io)
             (st.retired || st.phase == :awaiting || st.phase == :streaming) && continue
             http_retire(io, st)
         end
         sleep(0.05)
     end
-    for (_, st) in collect(io.states)
+    for st in _sockets_snapshot!(io)
         st.retired || http_finalize(io, st)
     end
     return
@@ -303,7 +360,7 @@ function _start_sockets_workers(server::Server)
         error("sockets backend failed to listen on " *
               "$(server.config.host):$(server.config.port): $e")
     end
-    log!(server.logger, Info,
+    _safe_log!(server.logger, Info,
          "sockets backend listening on $(server.config.host):$(server.config.port)")
 
     io = SocketsIO(server, listener)

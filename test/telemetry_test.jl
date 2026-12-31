@@ -1,6 +1,18 @@
 using Test
 using Ciro
 
+mutable struct CountingWriter <: IO
+    inner :: IOBuffer
+    calls :: Int
+end
+
+CountingWriter() = CountingWriter(IOBuffer(), 0)
+
+function Base.unsafe_write(w::CountingWriter, p::Ptr{UInt8}, n::UInt)
+    w.calls += 1
+    return Base.unsafe_write(w.inner, p, n)
+end
+
 @testset "Telemetry" begin
 
     @testset "NullTelemetry is inert" begin
@@ -86,11 +98,42 @@ using Ciro
         @test count(==('\n'), String(take!(buf))) == 200
     end
 
+    @testset "AccessLog writes each line in one call" begin
+        out = CountingWriter()
+        log = AccessLog(out)
+        for i in 1:10
+            telemetry_response!(log, Methods.POST, "/item/$i", 201, i, 0.001)
+        end
+        @test out.calls == 10
+        text = String(take!(out.inner))
+        @test count(==('\n'), text) == 10
+        @test all(occursin("\"POST /item/$i\" 201 $i 1.0ms\n", text) for i in 1:10)
+    end
+
     @testset "catcher wrapper counts and delegates" begin
         m = ServerMetrics()
         c = Ciro.Interface._TelemetryCatcher(DefaultCatcher(), m)
         resp = intercept(c, ErrorException("boom"), nothing)
         @test resp.status == 500
         @test metrics_snapshot(m).exceptions == 1
+    end
+
+    @testset "ServerMetrics aggregates thread shards" begin
+        m = ServerMetrics()
+        n = 50
+        tasks = [Threads.@spawn begin
+                     for _ in 1:n
+                         telemetry_request!(m, Methods.GET, "/x", UInt8(1))
+                         telemetry_read!(m, 2)
+                         telemetry_response!(m, Methods.GET, "/x", 200, 3, 0.0)
+                     end
+                 end for _ in 1:8]
+        foreach(wait, tasks)
+        s = metrics_snapshot(m)
+        @test s.requests == 8 * n
+        @test s.responses == 8 * n
+        @test s.status_2xx == 8 * n
+        @test s.bytes_in == 8 * n * 2
+        @test s.bytes_out == 8 * n * 3
     end
 end

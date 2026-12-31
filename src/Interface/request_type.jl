@@ -157,6 +157,62 @@ function Base.copy(req::Request)
                    Vector{UInt8}(req.body), req.minor_version)
 end
 
+"""Owned snapshot for async dispatch: one byte copy of the request head (plus
+body when it lives in the same buffer) with header/target views into that
+copy. Falls back to `copy(req)` for materialized/custom requests."""
+function _copy_request_for_async(req::Request)
+    hdrs = req.headers
+    hdrs isa Headers || return copy(req)
+    hb = hdrs.hbuf
+    buf = hdrs.buf
+    headlen = try
+        PicoHTTPParser.head_length(hb)
+    catch
+        return copy(req)
+    end
+    body = req.body
+    body_in_buf = body isa SubArray && parent(body) === buf
+    if body_in_buf
+        r = parentindices(body)[1]
+        if isempty(r)
+            owned = Vector{UInt8}(undef, headlen)
+            copyto!(owned, 1, buf, 1, headlen)
+            body2 = view(owned, 1:0)
+        else
+            total = max(headlen, last(r))
+            length(buf) >= total || return copy(req)
+            owned = Vector{UInt8}(undef, total)
+            copyto!(owned, 1, buf, 1, total)
+            body2 = view(owned, first(r):last(r))
+        end
+    else
+        owned = Vector{UInt8}(undef, headlen)
+        copyto!(owned, 1, buf, 1, headlen)
+        body2 = Vector{UInt8}(body)
+    end
+    hb2 = PicoHTTPParser.HeaderBuffer(max(1, hdrs.n))
+    PicoHTTPParser.parse_request_head!(hb2, owned) === :done || return copy(req)
+    headers2 = Headers(hb2, owned, length(hb2))
+    target = PicoHTTPParser.request_target(hb2, owned)
+    method2 = PicoHTTPParser.request_method(hb2, owned)
+    path2, query2 = _split_target(target)
+    return Request(method2, target, path2, query2, headers2, body2, req.minor_version)
+end
+
+"""RequestContext copy used at the async boundary. Keeps Trie route params as
+byte ranges into the owned snapshot instead of materializing every value."""
+function _async_request_context(req::Request, params)
+    snap = _copy_request_for_async(req)
+    p = if params === ()
+        ()
+    elseif params isa Vector{Pair{Symbol,UnitRange{Int}}}
+        copy(params)
+    else
+        _materialize_params(RequestContext(req, params))
+    end
+    return RequestContext(snap, p)
+end
+
 function Request(method::AbstractString, target::AbstractString;
                  headers::AbstractVector{<:Pair}=Pair{String,String}[],
                  body::AbstractVector{UInt8}=UInt8[],
